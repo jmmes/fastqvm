@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">FastQVM</title>
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2="0.85" y2="1">
+      <stop stop-color="#193952"/>
+      <stop offset="1" stop-color="#071623"/>
+    </linearGradient>
+    <linearGradient id="arc" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop stop-color="#85F5D8"/>
+      <stop offset="1" stop-color="#11BCAC"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="29" fill="url(#base)"/>
+  <path fill="url(#arc)" d="M25 69a41 41 0 1 1 45 34l-9-16a24 24 0 1 0-19-18Z"/>
+  <path fill="#FAFCFD" d="M14 56h56l-8 13H14zm6 20h35l-8 13H20z"/>
+  <path fill="#FFB349" d="M65 75h21l24 31H89Z"/>
+</svg>

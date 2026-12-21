@@ -1,0 +1,32 @@
+#include <winver.h>
+#include "config-host.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION FASTQVM_MAJOR,FASTQVM_MINOR,FASTQVM_MICRO,0
+PRODUCTVERSION FASTQVM_MAJOR,FASTQVM_MINOR,FASTQVM_MICRO,0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+{
+  BLOCK "StringFileInfo"
+  {
+    BLOCK "040904E4"
+    {
+      VALUE "CompanyName", "Sinapis"
+      VALUE "FileDescription", "FastQVM for iOS (based on QEMU)"
+      VALUE "Comments", "Independent system emulator based on QEMU. See LICENSE and COPYING for license information."
+      VALUE "FileVersion", FASTQVM_VERSION
+      VALUE "ProductVersion", FASTQVM_VERSION
+      VALUE "LegalCopyright", "Copyright ChefKiss and the Inferno team. Released under the GNU General Public License, version 3."
+      VALUE "LegalTrademarks", "QEMU is a trademark of Fabrice Bellard."
+      VALUE "ProductName", "FastQVM"
+    }
+  }
+  BLOCK "VarFileInfo"
+  {
+    VALUE "Translation", 0x0409, 1252
+  }
+}
+
+IDI_ICON1 ICON "ui/icons/fastqvm.ico"

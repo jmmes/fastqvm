@@ -1,0 +1,6521 @@
+/*
+ * Tiny Code Generator for QEMU
+ *
+ * Copyright (c) 2008 Fabrice Bellard
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE.
+ */
+
+#include "tcg/sinapis-neon.h"
+
+#ifdef SINAPIS_RAS_X64
+#include "hw/core/cpu.h"
+#include "accel/tcg/tb-jmp-cache.h"
+#endif
+
+/* Used for function call generation. */
+#define TCG_TARGET_STACK_ALIGN 16
+#if defined(_WIN64)
+#define TCG_TARGET_CALL_STACK_OFFSET 32
+#else
+#define TCG_TARGET_CALL_STACK_OFFSET 0
+#endif
+#define TCG_TARGET_CALL_ARG_I32      TCG_CALL_ARG_NORMAL
+#define TCG_TARGET_CALL_ARG_I64      TCG_CALL_ARG_NORMAL
+#if defined(_WIN64)
+# define TCG_TARGET_CALL_ARG_I128    TCG_CALL_ARG_BY_REF
+# define TCG_TARGET_CALL_RET_I128    TCG_CALL_RET_BY_VEC
+#elif TCG_TARGET_REG_BITS == 64
+# define TCG_TARGET_CALL_ARG_I128    TCG_CALL_ARG_NORMAL
+# define TCG_TARGET_CALL_RET_I128    TCG_CALL_RET_NORMAL
+#else
+# define TCG_TARGET_CALL_ARG_I128    TCG_CALL_ARG_NORMAL
+# define TCG_TARGET_CALL_RET_I128    TCG_CALL_RET_BY_REF
+#endif
+
+#ifdef CONFIG_DEBUG_TCG
+static const char * const tcg_target_reg_names[TCG_TARGET_NB_REGS] = {
+#if TCG_TARGET_REG_BITS == 64
+    "%rax", "%rcx", "%rdx", "%rbx", "%rsp", "%rbp", "%rsi", "%rdi",
+#else
+    "%eax", "%ecx", "%edx", "%ebx", "%esp", "%ebp", "%esi", "%edi",
+#endif
+    "%r8",  "%r9",  "%r10", "%r11", "%r12", "%r13", "%r14", "%r15",
+    "%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7",
+#if TCG_TARGET_REG_BITS == 64
+    "%xmm8", "%xmm9", "%xmm10", "%xmm11",
+    "%xmm12", "%xmm13", "%xmm14", "%xmm15",
+#endif
+};
+#endif
+
+static int tcg_target_reg_alloc_order[] = {
+#if TCG_TARGET_REG_BITS == 64
+    TCG_REG_RBP,
+    TCG_REG_RBX,
+    TCG_REG_R12,
+    TCG_REG_R13,
+    TCG_REG_R14,
+    TCG_REG_R15,
+    TCG_REG_R10,
+    TCG_REG_R11,
+    TCG_REG_R9,
+    TCG_REG_R8,
+    TCG_REG_RCX,
+    TCG_REG_RDX,
+    TCG_REG_RSI,
+    TCG_REG_RDI,
+    TCG_REG_RAX,
+#else
+    TCG_REG_EBX,
+    TCG_REG_ESI,
+    TCG_REG_EDI,
+    TCG_REG_EBP,
+    TCG_REG_ECX,
+    TCG_REG_EDX,
+    TCG_REG_EAX,
+#endif
+    TCG_REG_XMM0,
+    TCG_REG_XMM1,
+    TCG_REG_XMM2,
+    TCG_REG_XMM3,
+    TCG_REG_XMM4,
+    TCG_REG_XMM5,
+#ifndef _WIN64
+    /* The Win64 ABI has xmm6-xmm15 as caller-saves, and we do not save
+       any of them.  Therefore only allow xmm0-xmm5 to be allocated.  */
+    TCG_REG_XMM6,
+    TCG_REG_XMM7,
+#if TCG_TARGET_REG_BITS == 64
+    TCG_REG_XMM8,
+    TCG_REG_XMM9,
+    TCG_REG_XMM10,
+    TCG_REG_XMM11,
+    TCG_REG_XMM12,
+    TCG_REG_XMM13,
+    TCG_REG_XMM14,
+    TCG_REG_XMM15,
+#endif
+#endif
+};
+
+#define TCG_TMP_VEC  TCG_REG_XMM5
+
+static const int tcg_target_call_iarg_regs[] = {
+#if TCG_TARGET_REG_BITS == 64
+#if defined(_WIN64)
+    TCG_REG_RCX,
+    TCG_REG_RDX,
+#else
+    TCG_REG_RDI,
+    TCG_REG_RSI,
+    TCG_REG_RDX,
+    TCG_REG_RCX,
+#endif
+    TCG_REG_R8,
+    TCG_REG_R9,
+#else
+    /* 32 bit mode uses stack based calling convention (GCC default). */
+#endif
+};
+
+static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
+{
+    switch (kind) {
+    case TCG_CALL_RET_NORMAL:
+        tcg_debug_assert(slot >= 0 && slot <= 1);
+        return slot ? TCG_REG_EDX : TCG_REG_EAX;
+#ifdef _WIN64
+    case TCG_CALL_RET_BY_VEC:
+        tcg_debug_assert(slot == 0);
+        return TCG_REG_XMM0;
+#endif
+    default:
+        g_assert_not_reached();
+    }
+}
+
+/* Constants we accept.  */
+#define TCG_CT_CONST_S32 0x100
+#define TCG_CT_CONST_U32 0x200
+#define TCG_CT_CONST_I32 0x400
+#define TCG_CT_CONST_WSZ 0x800
+#define TCG_CT_CONST_TST 0x1000
+#define TCG_CT_CONST_ZERO 0x2000
+
+/* Registers used with L constraint, which are the first argument
+   registers on x86_64, and two random call clobbered registers on
+   i386. */
+#if TCG_TARGET_REG_BITS == 64
+# define TCG_REG_L0 tcg_target_call_iarg_regs[0]
+# define TCG_REG_L1 tcg_target_call_iarg_regs[1]
+#else
+# define TCG_REG_L0 TCG_REG_EAX
+# define TCG_REG_L1 TCG_REG_EDX
+#endif
+
+#if TCG_TARGET_REG_BITS == 64
+# define ALL_GENERAL_REGS      0x0000ffffu
+# define ALL_VECTOR_REGS       0xffff0000u
+# define ALL_BYTEL_REGS        ALL_GENERAL_REGS
+#else
+# define ALL_GENERAL_REGS      0x000000ffu
+# define ALL_VECTOR_REGS       0x00ff0000u
+# define ALL_BYTEL_REGS        0x0000000fu
+#endif
+#define SOFTMMU_RESERVE_REGS \
+    ((1 << TCG_REG_L0) | (1 << TCG_REG_L1))
+
+#define have_bmi2       (cpuinfo & CPUINFO_BMI2)
+#define have_lzcnt      (cpuinfo & CPUINFO_LZCNT)
+
+/* Set once before starting any translation threads. */
+#if TCG_TARGET_REG_BITS == 64
+static bool x64_jit_extra;
+#else
+#define x64_jit_extra false
+#endif
+
+static const tcg_insn_unit *tb_ret_addr;
+
+static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
+                        intptr_t value, intptr_t addend)
+{
+    value += addend;
+    switch(type) {
+    case R_386_PC32:
+        value -= (uintptr_t)tcg_splitwx_to_rx(code_ptr);
+        if (value != (int32_t)value) {
+            return false;
+        }
+        /* FALLTHRU */
+    case R_386_32:
+        tcg_patch32(code_ptr, value);
+        break;
+    case R_386_PC8:
+        value -= (uintptr_t)tcg_splitwx_to_rx(code_ptr);
+        if (value != (int8_t)value) {
+            return false;
+        }
+        tcg_patch8(code_ptr, value);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    return true;
+}
+
+/* test if a constant matches the constraint */
+static bool tcg_target_const_match(int64_t val, int ct,
+                                   TCGType type, TCGCond cond, int vece)
+{
+    if (ct & TCG_CT_CONST) {
+        return 1;
+    }
+    if (type == TCG_TYPE_I32) {
+        if (ct & (TCG_CT_CONST_S32 | TCG_CT_CONST_U32 |
+                  TCG_CT_CONST_I32 | TCG_CT_CONST_TST)) {
+            return 1;
+        }
+    } else {
+        if ((ct & TCG_CT_CONST_S32) && val == (int32_t)val) {
+            return 1;
+        }
+        if ((ct & TCG_CT_CONST_U32) && val == (uint32_t)val) {
+            return 1;
+        }
+        if ((ct & TCG_CT_CONST_I32) && ~val == (int32_t)~val) {
+            return 1;
+        }
+        /*
+         * This will be used in combination with TCG_CT_CONST_S32,
+         * so "normal" TESTQ is already matched.  Also accept:
+         *    TESTQ -> TESTL   (uint32_t)
+         *    TESTQ -> BT      (is_power_of_2)
+         */
+        if ((ct & TCG_CT_CONST_TST)
+            && is_tst_cond(cond)
+            && (val == (uint32_t)val || is_power_of_2(val))) {
+            return 1;
+        }
+    }
+    if ((ct & TCG_CT_CONST_WSZ) && val == (type == TCG_TYPE_I32 ? 32 : 64)) {
+        return 1;
+    }
+    if ((ct & TCG_CT_CONST_ZERO) && val == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+# define LOWREGMASK(x)	((x) & 7)
+
+#define P_EXT		0x100		/* 0x0f opcode prefix */
+#define P_EXT38         0x200           /* 0x0f 0x38 opcode prefix */
+#define P_DATA16        0x400           /* 0x66 opcode prefix */
+#define P_VEXW          0x1000          /* Set VEX.W = 1 */
+#if TCG_TARGET_REG_BITS == 64
+# define P_REXW         P_VEXW          /* Set REX.W = 1; match VEXW */
+# define P_REXB_R       0x2000          /* REG field as byte register */
+# define P_REXB_RM      0x4000          /* R/M field as byte register */
+# define P_GS           0x8000          /* gs segment override */
+#else
+# define P_REXW		0
+# define P_REXB_R	0
+# define P_REXB_RM	0
+# define P_GS           0
+#endif
+#define P_EXT3A         0x10000         /* 0x0f 0x3a opcode prefix */
+#define P_SIMDF3        0x20000         /* 0xf3 opcode prefix */
+#define P_SIMDF2        0x40000         /* 0xf2 opcode prefix */
+#define P_VEXL          0x80000         /* Set VEX.L = 1 */
+#define P_EVEX          0x100000        /* Requires EVEX encoding */
+
+#define OPC_ARITH_EbIb	(0x80)
+#define OPC_ARITH_EvIz	(0x81)
+#define OPC_ARITH_EvIb	(0x83)
+#define OPC_ARITH_EvGv	(0x01)		/* ... plus (ARITH_FOO << 3) */
+#define OPC_ARITH_GvEv	(0x03)		/* ... plus (ARITH_FOO << 3) */
+#define OPC_ANDN        (0xf2 | P_EXT38)
+#define OPC_ADD_GvEv	(OPC_ARITH_GvEv | (ARITH_ADD << 3))
+#define OPC_AND_GvEv    (OPC_ARITH_GvEv | (ARITH_AND << 3))
+#define OPC_BLENDPS     (0x0c | P_EXT3A | P_DATA16)
+#define OPC_BSF         (0xbc | P_EXT)
+#define OPC_BSR         (0xbd | P_EXT)
+#define OPC_BSWAP	(0xc8 | P_EXT)
+#define OPC_CALL_Jz	(0xe8)
+#define OPC_CMOVCC      (0x40 | P_EXT)  /* ... plus condition code */
+#define OPC_CMPXCHG_EvGv (0xb1 | P_EXT)
+#define OPC_CMPXCHG16B   (0xc7 | P_EXT | P_REXW)
+#define OPC_CMP_GvEv	(OPC_ARITH_GvEv | (ARITH_CMP << 3))
+#define OPC_CMP_eAXIz   (0x3d)
+#define OPC_CWDE        (0x98)
+#define OPC_DEC_r32	(0x48)
+#define OPC_IMUL_GvEv	(0xaf | P_EXT)
+#define OPC_IMUL_GvEvIb	(0x6b)
+#define OPC_IMUL_GvEvIz	(0x69)
+#define OPC_INC_r32	(0x40)
+#define OPC_JCC_long	(0x80 | P_EXT)	/* ... plus condition code */
+#define OPC_JCC_short	(0x70)		/* ... plus condition code */
+#define OPC_JMP_long	(0xe9)
+#define OPC_JMP_short	(0xeb)
+#define OPC_LEA         (0x8d)
+#define OPC_LZCNT       (0xbd | P_EXT | P_SIMDF3)
+#define OPC_MOVB_EvGv	(0x88)		/* stores, more or less */
+#define OPC_MOVL_EvGv	(0x89)		/* stores, more or less */
+#define OPC_MOVL_GvEv	(0x8b)		/* loads, more or less */
+#define OPC_MOVB_EvIz   (0xc6)
+#define OPC_MOVL_EvIz	(0xc7)
+#define OPC_MOVB_Ib     (0xb0)
+#define OPC_MOVL_Iv     (0xb8)
+#define OPC_MOVBE_GyMy  (0xf0 | P_EXT38)
+#define OPC_MOVBE_MyGy  (0xf1 | P_EXT38)
+#define OPC_MOVD_VyEy   (0x6e | P_EXT | P_DATA16)
+#define OPC_MOVD_EyVy   (0x7e | P_EXT | P_DATA16)
+#define OPC_MOVDDUP     (0x12 | P_EXT | P_SIMDF2)
+#define OPC_MOVDQA_VxWx (0x6f | P_EXT | P_DATA16)
+#define OPC_MOVDQA_WxVx (0x7f | P_EXT | P_DATA16)
+#define OPC_MOVDQU_VxWx (0x6f | P_EXT | P_SIMDF3)
+#define OPC_MOVDQU_WxVx (0x7f | P_EXT | P_SIMDF3)
+#define OPC_MOVQ_VqWq   (0x7e | P_EXT | P_SIMDF3)
+#define OPC_MOVQ_WqVq   (0xd6 | P_EXT | P_DATA16)
+#define OPC_MOVSBL	(0xbe | P_EXT)
+#define OPC_MOVSWL	(0xbf | P_EXT)
+#define OPC_MOVSLQ	(0x63 | P_REXW)
+#define OPC_MOVZBL	(0xb6 | P_EXT)
+#define OPC_MOVZWL	(0xb7 | P_EXT)
+#define OPC_PAVGB       (0xe0 | P_EXT | P_DATA16)
+#define OPC_PAVGW       (0xe3 | P_EXT | P_DATA16)
+#define OPC_PABSB       (0x1c | P_EXT38 | P_DATA16)
+#define OPC_PABSW       (0x1d | P_EXT38 | P_DATA16)
+#define OPC_PABSD       (0x1e | P_EXT38 | P_DATA16)
+#define OPC_VPABSQ      (0x1f | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_PACKSSDW    (0x6b | P_EXT | P_DATA16)
+#define OPC_PACKSSWB    (0x63 | P_EXT | P_DATA16)
+#define OPC_PACKUSDW    (0x2b | P_EXT38 | P_DATA16)
+#define OPC_PACKUSWB    (0x67 | P_EXT | P_DATA16)
+#define OPC_PADDB       (0xfc | P_EXT | P_DATA16)
+#define OPC_PADDW       (0xfd | P_EXT | P_DATA16)
+#define OPC_PADDD       (0xfe | P_EXT | P_DATA16)
+#define OPC_PADDQ       (0xd4 | P_EXT | P_DATA16)
+#define OPC_PADDSB      (0xec | P_EXT | P_DATA16)
+#define OPC_PADDSW      (0xed | P_EXT | P_DATA16)
+#define OPC_PADDUB      (0xdc | P_EXT | P_DATA16)
+#define OPC_PADDUW      (0xdd | P_EXT | P_DATA16)
+#define OPC_PAND        (0xdb | P_EXT | P_DATA16)
+#define OPC_PANDN       (0xdf | P_EXT | P_DATA16)
+#define OPC_PBLENDW     (0x0e | P_EXT3A | P_DATA16)
+#define OPC_PALIGNR     (0x0f | P_EXT3A | P_DATA16)
+#define OPC_PCMPEQB     (0x74 | P_EXT | P_DATA16)
+#define OPC_PCMPEQW     (0x75 | P_EXT | P_DATA16)
+#define OPC_PCMPEQD     (0x76 | P_EXT | P_DATA16)
+#define OPC_PCMPEQQ     (0x29 | P_EXT38 | P_DATA16)
+#define OPC_PCMPGTB     (0x64 | P_EXT | P_DATA16)
+#define OPC_PCMPGTW     (0x65 | P_EXT | P_DATA16)
+#define OPC_PCMPGTD     (0x66 | P_EXT | P_DATA16)
+#define OPC_PCMPGTQ     (0x37 | P_EXT38 | P_DATA16)
+#define OPC_PEXTRD      (0x16 | P_EXT3A | P_DATA16)
+#define OPC_PINSRD      (0x22 | P_EXT3A | P_DATA16)
+#define OPC_PMAXSB      (0x3c | P_EXT38 | P_DATA16)
+#define OPC_PMAXSW      (0xee | P_EXT | P_DATA16)
+#define OPC_PMAXSD      (0x3d | P_EXT38 | P_DATA16)
+#define OPC_VPMAXSQ     (0x3d | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_PMAXUB      (0xde | P_EXT | P_DATA16)
+#define OPC_PMAXUW      (0x3e | P_EXT38 | P_DATA16)
+#define OPC_PMAXUD      (0x3f | P_EXT38 | P_DATA16)
+#define OPC_VPMAXUQ     (0x3f | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_PMINSB      (0x38 | P_EXT38 | P_DATA16)
+#define OPC_PMINSW      (0xea | P_EXT | P_DATA16)
+#define OPC_PMINSD      (0x39 | P_EXT38 | P_DATA16)
+#define OPC_VPMINSQ     (0x39 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_PMINUB      (0xda | P_EXT | P_DATA16)
+#define OPC_PMINUW      (0x3a | P_EXT38 | P_DATA16)
+#define OPC_PMINUD      (0x3b | P_EXT38 | P_DATA16)
+#define OPC_VPMINUQ     (0x3b | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_PMOVSXBW    (0x20 | P_EXT38 | P_DATA16)
+#define OPC_PMOVSXWD    (0x23 | P_EXT38 | P_DATA16)
+#define OPC_PMOVSXDQ    (0x25 | P_EXT38 | P_DATA16)
+#define OPC_PMOVZXBW    (0x30 | P_EXT38 | P_DATA16)
+#define OPC_PMOVZXWD    (0x33 | P_EXT38 | P_DATA16)
+#define OPC_PMOVZXDQ    (0x35 | P_EXT38 | P_DATA16)
+#define OPC_PMULLW      (0xd5 | P_EXT | P_DATA16)
+#define OPC_PMULLD      (0x40 | P_EXT38 | P_DATA16)
+#define OPC_VPMULLQ     (0x40 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_POR         (0xeb | P_EXT | P_DATA16)
+#define OPC_PSHUFB      (0x00 | P_EXT38 | P_DATA16)
+#define OPC_PSHUFD      (0x70 | P_EXT | P_DATA16)
+#define OPC_PSHUFLW     (0x70 | P_EXT | P_SIMDF2)
+#define OPC_PSHUFHW     (0x70 | P_EXT | P_SIMDF3)
+#define OPC_PSHIFTW_Ib  (0x71 | P_EXT | P_DATA16) /* /2 /6 /4 */
+#define OPC_PSHIFTD_Ib  (0x72 | P_EXT | P_DATA16) /* /1 /2 /6 /4 */
+#define OPC_PSHIFTQ_Ib  (0x73 | P_EXT | P_DATA16) /* /2 /6 /4 */
+#define OPC_PSLLW       (0xf1 | P_EXT | P_DATA16)
+#define OPC_PSLLD       (0xf2 | P_EXT | P_DATA16)
+#define OPC_PSLLQ       (0xf3 | P_EXT | P_DATA16)
+#define OPC_PSRAW       (0xe1 | P_EXT | P_DATA16)
+#define OPC_PSRAD       (0xe2 | P_EXT | P_DATA16)
+#define OPC_VPSRAQ      (0xe2 | P_EXT | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_PSRLW       (0xd1 | P_EXT | P_DATA16)
+#define OPC_PSRLD       (0xd2 | P_EXT | P_DATA16)
+#define OPC_PSRLQ       (0xd3 | P_EXT | P_DATA16)
+#define OPC_PSUBB       (0xf8 | P_EXT | P_DATA16)
+#define OPC_PSUBW       (0xf9 | P_EXT | P_DATA16)
+#define OPC_PSUBD       (0xfa | P_EXT | P_DATA16)
+#define OPC_PSUBQ       (0xfb | P_EXT | P_DATA16)
+#define OPC_PSUBSB      (0xe8 | P_EXT | P_DATA16)
+#define OPC_PSUBSW      (0xe9 | P_EXT | P_DATA16)
+#define OPC_PSUBUB      (0xd8 | P_EXT | P_DATA16)
+#define OPC_PSUBUW      (0xd9 | P_EXT | P_DATA16)
+#define OPC_PUNPCKLBW   (0x60 | P_EXT | P_DATA16)
+#define OPC_PUNPCKLWD   (0x61 | P_EXT | P_DATA16)
+#define OPC_PUNPCKLDQ   (0x62 | P_EXT | P_DATA16)
+#define OPC_PUNPCKLQDQ  (0x6c | P_EXT | P_DATA16)
+#define OPC_PUNPCKHBW   (0x68 | P_EXT | P_DATA16)
+#define OPC_PUNPCKHWD   (0x69 | P_EXT | P_DATA16)
+#define OPC_PUNPCKHDQ   (0x6a | P_EXT | P_DATA16)
+#define OPC_PUNPCKHQDQ  (0x6d | P_EXT | P_DATA16)
+#define OPC_PXOR        (0xef | P_EXT | P_DATA16)
+#define OPC_POP_r32	(0x58)
+#define OPC_POPCNT      (0xb8 | P_EXT | P_SIMDF3)
+#define OPC_PUSH_r32	(0x50)
+#define OPC_PUSH_Iv	(0x68)
+#define OPC_PUSH_Ib	(0x6a)
+#define OPC_RET		(0xc3)
+#define OPC_RORX        (0xf0 | P_EXT3A | P_SIMDF2)
+#define OPC_SETCC	(0x90 | P_EXT | P_REXB_RM) /* ... plus cc */
+#define OPC_SHIFT_1	(0xd1)
+#define OPC_SHIFT_Ib	(0xc1)
+#define OPC_SHIFT_cl	(0xd3)
+#define OPC_SARX        (0xf7 | P_EXT38 | P_SIMDF3)
+#define OPC_SHUFPS      (0xc6 | P_EXT)
+#define OPC_SHLX        (0xf7 | P_EXT38 | P_DATA16)
+#define OPC_SHRX        (0xf7 | P_EXT38 | P_SIMDF2)
+#define OPC_SHRD_Ib     (0xac | P_EXT)
+#define OPC_STC         (0xf9)
+#define OPC_SUB_GvEv    (OPC_ARITH_GvEv | (ARITH_SUB << 3))
+#define OPC_TESTB	(0x84)
+#define OPC_TESTL	(0x85)
+#define OPC_TEST_ALIb   (0xa8)
+#define OPC_TEST_eAXIz  (0xa9)
+#define OPC_TZCNT       (0xbc | P_EXT | P_SIMDF3)
+#define OPC_UD2         (0x0b | P_EXT)
+#define OPC_VPBLENDD    (0x02 | P_EXT3A | P_DATA16)
+#define OPC_VPBLENDVB   (0x4c | P_EXT3A | P_DATA16)
+#define OPC_VPBLENDMB   (0x66 | P_EXT38 | P_DATA16 | P_EVEX)
+#define OPC_VPBLENDMW   (0x66 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPBLENDMD   (0x64 | P_EXT38 | P_DATA16 | P_EVEX)
+#define OPC_VPBLENDMQ   (0x64 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPCMPB      (0x3f | P_EXT3A | P_DATA16 | P_EVEX)
+#define OPC_VPCMPUB     (0x3e | P_EXT3A | P_DATA16 | P_EVEX)
+#define OPC_VPCMPW      (0x3f | P_EXT3A | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPCMPUW     (0x3e | P_EXT3A | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPCMPD      (0x1f | P_EXT3A | P_DATA16 | P_EVEX)
+#define OPC_VPCMPUD     (0x1e | P_EXT3A | P_DATA16 | P_EVEX)
+#define OPC_VPCMPQ      (0x1f | P_EXT3A | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPCMPUQ     (0x1e | P_EXT3A | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPINSRB     (0x20 | P_EXT3A | P_DATA16)
+#define OPC_VPINSRW     (0xc4 | P_EXT | P_DATA16)
+#define OPC_VBROADCASTSS (0x18 | P_EXT38 | P_DATA16)
+#define OPC_VBROADCASTSD (0x19 | P_EXT38 | P_DATA16)
+#define OPC_VPBROADCASTB (0x78 | P_EXT38 | P_DATA16)
+#define OPC_VPBROADCASTW (0x79 | P_EXT38 | P_DATA16)
+#define OPC_VPBROADCASTD (0x58 | P_EXT38 | P_DATA16)
+#define OPC_VPBROADCASTQ (0x59 | P_EXT38 | P_DATA16)
+#define OPC_VGF2P8AFFINEQB (0xce | P_EXT3A | P_DATA16 | P_VEXW)
+#define OPC_VPMOVM2B    (0x28 | P_EXT38 | P_SIMDF3 | P_EVEX)
+#define OPC_VPMOVM2W    (0x28 | P_EXT38 | P_SIMDF3 | P_VEXW | P_EVEX)
+#define OPC_VPMOVM2D    (0x38 | P_EXT38 | P_SIMDF3 | P_EVEX)
+#define OPC_VPMOVM2Q    (0x38 | P_EXT38 | P_SIMDF3 | P_VEXW | P_EVEX)
+#define OPC_VPERMQ      (0x00 | P_EXT3A | P_DATA16 | P_VEXW)
+#define OPC_VPERM2I128  (0x46 | P_EXT3A | P_DATA16 | P_VEXL)
+#define OPC_VPROLVD     (0x15 | P_EXT38 | P_DATA16 | P_EVEX)
+#define OPC_VPROLVQ     (0x15 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPRORVD     (0x14 | P_EXT38 | P_DATA16 | P_EVEX)
+#define OPC_VPRORVQ     (0x14 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSHLDW     (0x70 | P_EXT3A | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSHLDD     (0x71 | P_EXT3A | P_DATA16 | P_EVEX)
+#define OPC_VPSHLDQ     (0x71 | P_EXT3A | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSHLDVW    (0x70 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSHLDVD    (0x71 | P_EXT38 | P_DATA16 | P_EVEX)
+#define OPC_VPSHLDVQ    (0x71 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSHRDVW    (0x72 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSHRDVD    (0x73 | P_EXT38 | P_DATA16 | P_EVEX)
+#define OPC_VPSHRDVQ    (0x73 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSLLVW     (0x12 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSLLVD     (0x47 | P_EXT38 | P_DATA16)
+#define OPC_VPSLLVQ     (0x47 | P_EXT38 | P_DATA16 | P_VEXW)
+#define OPC_VPSRAVW     (0x11 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSRAVD     (0x46 | P_EXT38 | P_DATA16)
+#define OPC_VPSRAVQ     (0x46 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSRLVW     (0x10 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPSRLVD     (0x45 | P_EXT38 | P_DATA16)
+#define OPC_VPSRLVQ     (0x45 | P_EXT38 | P_DATA16 | P_VEXW)
+#define OPC_VPTERNLOGQ  (0x25 | P_EXT3A | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPTESTMB    (0x26 | P_EXT38 | P_DATA16 | P_EVEX)
+#define OPC_VPTESTMW    (0x26 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPTESTMD    (0x27 | P_EXT38 | P_DATA16 | P_EVEX)
+#define OPC_VPTESTMQ    (0x27 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
+#define OPC_VPTESTNMB   (0x26 | P_EXT38 | P_SIMDF3 | P_EVEX)
+#define OPC_VPTESTNMW   (0x26 | P_EXT38 | P_SIMDF3 | P_VEXW | P_EVEX)
+#define OPC_VPTESTNMD   (0x27 | P_EXT38 | P_SIMDF3 | P_EVEX)
+#define OPC_VPTESTNMQ   (0x27 | P_EXT38 | P_SIMDF3 | P_VEXW | P_EVEX)
+#define OPC_VZEROUPPER  (0x77 | P_EXT)
+#define OPC_XADD_EvGv   (0xc1 | P_EXT)
+#define OPC_XCHG_ax_r32	(0x90)
+#define OPC_XCHG_EvGv   (0x87)
+
+/* Scalar FP: the prefix selects single (P_SIMDF3) or double (P_SIMDF2). */
+#define OPC_SQRTS      (0x51 | P_EXT)
+#define OPC_ADDS       (0x58 | P_EXT)
+#define OPC_MULS       (0x59 | P_EXT)
+#define OPC_CVTS2S     (0x5a | P_EXT) /* prefix of the source type */
+#define OPC_SUBS       (0x5c | P_EXT)
+#define OPC_MINS       (0x5d | P_EXT)
+#define OPC_DIVS       (0x5e | P_EXT)
+#define OPC_MAXS       (0x5f | P_EXT)
+#define OPC_CMPS       (0xc2 | P_EXT)
+#define OPC_MOVS_VxWx  (0x10 | P_EXT)
+#define OPC_MOVS_WxVx  (0x11 | P_EXT)
+#define OPC_CVTSI2S    (0x2a | P_EXT)
+#define OPC_CVTTS2SI   (0x2c | P_EXT)
+#define OPC_UCOMIS     (0x2e | P_EXT) /* P_DATA16 for double */
+#define OPC_COMIS      (0x2f | P_EXT)
+#define OPC_ROUNDSS    (0x0a | P_EXT3A | P_DATA16)
+#define OPC_ROUNDSD    (0x0b | P_EXT3A | P_DATA16)
+#define OPC_MOVAPS     (0x28 | P_EXT)
+#define OPC_ANDPS      (0x54 | P_EXT)
+#define OPC_XORPS      (0x57 | P_EXT)
+#define OPC_ROUNDPS    (0x08 | P_EXT3A | P_DATA16)
+#define OPC_ROUNDPD    (0x09 | P_EXT3A | P_DATA16)
+#define OPC_CVTDQ2PS   (0x5b | P_EXT)
+#define OPC_CVTTPS2DQ  (0x5b | P_EXT | P_SIMDF3)
+#define OPC_CVTPD2PS   (0x5a | P_EXT | P_DATA16)
+#define OPC_CVTPS2PD   (0x5a | P_EXT)
+#define OPC_MOVLHPS    (0x16 | P_EXT)
+#define OPC_MOVHLPS    (0x12 | P_EXT)
+#define OPC_HADDPS     (0x7c | P_EXT | P_SIMDF2)
+#define OPC_HADDPD     (0x7c | P_EXT | P_DATA16)
+#define OPC_MOVMSKPS   (0x50 | P_EXT)
+#define OPC_MOVMSKPD   (0x50 | P_EXT | P_DATA16)
+#define OPC_PMOVMSKB   (0xd7 | P_EXT | P_DATA16)
+#define OPC_PINSRW     (0xc4 | P_EXT | P_DATA16)
+#define OPC_PEXTRW_Mem (0x15 | P_EXT3A | P_DATA16)
+#define OPC_VCVTPH2PS  (0x13 | P_EXT38 | P_DATA16)
+#define OPC_VCVTPS2PH  (0x1d | P_EXT3A | P_DATA16)
+
+/* FMA3 231 forms: dest = vvvv * rm +/- dest; | P_VEXW for double. */
+#define OPC_VFMADD231P  (0xb8 | P_EXT38 | P_DATA16)
+#define OPC_VFMADD231S  (0xb9 | P_EXT38 | P_DATA16)
+#define OPC_VFNMADD231P (0xbc | P_EXT38 | P_DATA16)
+#define OPC_VFNMADD231S (0xbd | P_EXT38 | P_DATA16)
+
+#define OPC_GRP3_Eb     (0xf6)
+#define OPC_GRP3_Ev     (0xf7)
+#define OPC_GRP5        (0xff)
+#define OPC_GRP14       (0x73 | P_EXT | P_DATA16)
+#define OPC_GRPBT       (0xba | P_EXT)
+
+#define OPC_GRPBT_BT    4
+#define OPC_GRPBT_BTS   5
+#define OPC_GRPBT_BTR   6
+#define OPC_GRPBT_BTC   7
+
+/* Group 1 opcode extensions for 0x80-0x83.
+   These are also used as modifiers for OPC_ARITH.  */
+#define ARITH_ADD 0
+#define ARITH_OR  1
+#define ARITH_ADC 2
+#define ARITH_SBB 3
+#define ARITH_AND 4
+#define ARITH_SUB 5
+#define ARITH_XOR 6
+#define ARITH_CMP 7
+
+/* Group 2 opcode extensions for 0xc0, 0xc1, 0xd0-0xd3.  */
+#define SHIFT_ROL 0
+#define SHIFT_ROR 1
+#define SHIFT_SHL 4
+#define SHIFT_SHR 5
+#define SHIFT_SAR 7
+
+/* Group 3 opcode extensions for 0xf6, 0xf7.  To be used with OPC_GRP3.  */
+#define EXT3_TESTi 0
+#define EXT3_NOT   2
+#define EXT3_NEG   3
+#define EXT3_MUL   4
+#define EXT3_IMUL  5
+#define EXT3_DIV   6
+#define EXT3_IDIV  7
+
+/* Group 5 opcode extensions for 0xff.  To be used with OPC_GRP5.  */
+#define EXT5_INC_Ev	0
+#define EXT5_DEC_Ev	1
+#define EXT5_CALLN_Ev	2
+#define EXT5_JMPN_Ev	4
+
+/* Condition codes to be added to OPC_JCC_{long,short}.  */
+#define JCC_JMP (-1)
+#define JCC_JO  0x0
+#define JCC_JNO 0x1
+#define JCC_JB  0x2
+#define JCC_JAE 0x3
+#define JCC_JE  0x4
+#define JCC_JNE 0x5
+#define JCC_JBE 0x6
+#define JCC_JA  0x7
+#define JCC_JS  0x8
+#define JCC_JNS 0x9
+#define JCC_JP  0xa
+#define JCC_JNP 0xb
+#define JCC_JL  0xc
+#define JCC_JGE 0xd
+#define JCC_JLE 0xe
+#define JCC_JG  0xf
+
+static const uint8_t tcg_cond_to_jcc[] = {
+    [TCG_COND_EQ] = JCC_JE,
+    [TCG_COND_NE] = JCC_JNE,
+    [TCG_COND_LT] = JCC_JL,
+    [TCG_COND_GE] = JCC_JGE,
+    [TCG_COND_LE] = JCC_JLE,
+    [TCG_COND_GT] = JCC_JG,
+    [TCG_COND_LTU] = JCC_JB,
+    [TCG_COND_GEU] = JCC_JAE,
+    [TCG_COND_LEU] = JCC_JBE,
+    [TCG_COND_GTU] = JCC_JA,
+    [TCG_COND_TSTEQ] = JCC_JE,
+    [TCG_COND_TSTNE] = JCC_JNE,
+};
+
+#if TCG_TARGET_REG_BITS == 64
+static void tcg_out_opc(TCGContext *s, int opc, int r, int rm, int x)
+{
+    int rex;
+
+    if (opc & P_GS) {
+        tcg_out8(s, 0x65);
+    }
+    if (opc & P_DATA16) {
+        /* We should never be asking for both 16 and 64-bit operation.  */
+        tcg_debug_assert((opc & P_REXW) == 0);
+        tcg_out8(s, 0x66);
+    }
+    if (opc & P_SIMDF3) {
+        tcg_out8(s, 0xf3);
+    } else if (opc & P_SIMDF2) {
+        tcg_out8(s, 0xf2);
+    }
+
+    rex = 0;
+    rex |= (opc & P_REXW) ? 0x8 : 0x0;  /* REX.W */
+    rex |= (r & 8) >> 1;                /* REX.R */
+    rex |= (x & 8) >> 2;                /* REX.X */
+    rex |= (rm & 8) >> 3;               /* REX.B */
+
+    /* P_REXB_{R,RM} indicates that the given register is the low byte.
+       For %[abcd]l we need no REX prefix, but for %{si,di,bp,sp}l we do,
+       as otherwise the encoding indicates %[abcd]h.  Note that the values
+       that are ORed in merely indicate that the REX byte must be present;
+       those bits get discarded in output.  */
+    rex |= opc & (r >= 4 ? P_REXB_R : 0);
+    rex |= opc & (rm >= 4 ? P_REXB_RM : 0);
+
+    if (rex) {
+        tcg_out8(s, (uint8_t)(rex | 0x40));
+    }
+
+    if (opc & (P_EXT | P_EXT38 | P_EXT3A)) {
+        tcg_out8(s, 0x0f);
+        if (opc & P_EXT38) {
+            tcg_out8(s, 0x38);
+        } else if (opc & P_EXT3A) {
+            tcg_out8(s, 0x3a);
+        }
+    }
+
+    tcg_out8(s, opc);
+}
+#else
+static void tcg_out_opc(TCGContext *s, int opc)
+{
+    if (opc & P_DATA16) {
+        tcg_out8(s, 0x66);
+    }
+    if (opc & P_SIMDF3) {
+        tcg_out8(s, 0xf3);
+    } else if (opc & P_SIMDF2) {
+        tcg_out8(s, 0xf2);
+    }
+    if (opc & (P_EXT | P_EXT38 | P_EXT3A)) {
+        tcg_out8(s, 0x0f);
+        if (opc & P_EXT38) {
+            tcg_out8(s, 0x38);
+        } else if (opc & P_EXT3A) {
+            tcg_out8(s, 0x3a);
+        }
+    }
+    tcg_out8(s, opc);
+}
+/* Discard the register arguments to tcg_out_opc early, so as not to penalize
+   the 32-bit compilation paths.  This method works with all versions of gcc,
+   whereas relying on optimization may not be able to exclude them.  */
+#define tcg_out_opc(s, opc, r, rm, x)  (tcg_out_opc)(s, opc)
+#endif
+
+static void tcg_out_modrm(TCGContext *s, int opc, int r, int rm)
+{
+    tcg_out_opc(s, opc, r, rm, 0);
+    tcg_out8(s, 0xc0 | (LOWREGMASK(r) << 3) | LOWREGMASK(rm));
+}
+
+static void tcg_out_vex_opc(TCGContext *s, int opc, int r, int v,
+                            int rm, int index)
+{
+    int tmp;
+
+    if (opc & P_GS) {
+        tcg_out8(s, 0x65);
+    }
+    /* Use the two byte form if possible, which cannot encode
+       VEX.W, VEX.B, VEX.X, or an m-mmmm field other than P_EXT.  */
+    if ((opc & (P_EXT | P_EXT38 | P_EXT3A | P_VEXW)) == P_EXT
+        && ((rm | index) & 8) == 0) {
+        /* Two byte VEX prefix.  */
+        tcg_out8(s, 0xc5);
+
+        tmp = (r & 8 ? 0 : 0x80);              /* VEX.R */
+    } else {
+        /* Three byte VEX prefix.  */
+        tcg_out8(s, 0xc4);
+
+        /* VEX.m-mmmm */
+        if (opc & P_EXT3A) {
+            tmp = 3;
+        } else if (opc & P_EXT38) {
+            tmp = 2;
+        } else if (opc & P_EXT) {
+            tmp = 1;
+        } else {
+            g_assert_not_reached();
+        }
+        tmp |= (r & 8 ? 0 : 0x80);             /* VEX.R */
+        tmp |= (index & 8 ? 0 : 0x40);         /* VEX.X */
+        tmp |= (rm & 8 ? 0 : 0x20);            /* VEX.B */
+        tcg_out8(s, tmp);
+
+        tmp = (opc & P_VEXW ? 0x80 : 0);       /* VEX.W */
+    }
+
+    tmp |= (opc & P_VEXL ? 0x04 : 0);      /* VEX.L */
+    /* VEX.pp */
+    if (opc & P_DATA16) {
+        tmp |= 1;                          /* 0x66 */
+    } else if (opc & P_SIMDF3) {
+        tmp |= 2;                          /* 0xf3 */
+    } else if (opc & P_SIMDF2) {
+        tmp |= 3;                          /* 0xf2 */
+    }
+    tmp |= (~v & 15) << 3;                 /* VEX.vvvv */
+    tcg_out8(s, tmp);
+    tcg_out8(s, opc);
+}
+
+static void tcg_out_evex_opc(TCGContext *s, int opc, int r, int v,
+                             int rm, int index, int aaa, bool z)
+{
+    /* The entire 4-byte evex prefix; with R' and V' set. */
+    uint32_t p = 0x08041062;
+    int mm, pp;
+
+    tcg_debug_assert(have_avx512vl);
+
+    /* EVEX.mm */
+    if (opc & P_EXT3A) {
+        mm = 3;
+    } else if (opc & P_EXT38) {
+        mm = 2;
+    } else if (opc & P_EXT) {
+        mm = 1;
+    } else {
+        g_assert_not_reached();
+    }
+
+    /* EVEX.pp */
+    if (opc & P_DATA16) {
+        pp = 1;                          /* 0x66 */
+    } else if (opc & P_SIMDF3) {
+        pp = 2;                          /* 0xf3 */
+    } else if (opc & P_SIMDF2) {
+        pp = 3;                          /* 0xf2 */
+    } else {
+        pp = 0;
+    }
+
+    p = deposit32(p, 8, 2, mm);
+    p = deposit32(p, 13, 1, (rm & 8) == 0);             /* EVEX.RXB.B */
+    p = deposit32(p, 14, 1, (index & 8) == 0);          /* EVEX.RXB.X */
+    p = deposit32(p, 15, 1, (r & 8) == 0);              /* EVEX.RXB.R */
+    p = deposit32(p, 16, 2, pp);
+    p = deposit32(p, 19, 4, ~v);
+    p = deposit32(p, 23, 1, (opc & P_VEXW) != 0);
+    p = deposit32(p, 24, 3, aaa);
+    p = deposit32(p, 29, 2, (opc & P_VEXL) != 0);
+    p = deposit32(p, 31, 1, z);
+
+    tcg_out32(s, p);
+    tcg_out8(s, opc);
+}
+
+static void tcg_out_vex_modrm(TCGContext *s, int opc, int r, int v, int rm)
+{
+    if (opc & P_EVEX) {
+        tcg_out_evex_opc(s, opc, r, v, rm, 0, 0, false);
+    } else {
+        tcg_out_vex_opc(s, opc, r, v, rm, 0);
+    }
+    tcg_out8(s, 0xc0 | (LOWREGMASK(r) << 3) | LOWREGMASK(rm));
+}
+
+static void tcg_out_vex_modrm_type(TCGContext *s, int opc,
+                                   int r, int v, int rm, TCGType type)
+{
+    if (type == TCG_TYPE_V256) {
+        opc |= P_VEXL;
+    }
+    tcg_out_vex_modrm(s, opc, r, v, rm);
+}
+
+static void tcg_out_evex_modrm_type(TCGContext *s, int opc, int r, int v,
+                                    int rm, int aaa, bool z, TCGType type)
+{
+    if (type == TCG_TYPE_V256) {
+        opc |= P_VEXL;
+    }
+    tcg_out_evex_opc(s, opc, r, v, rm, 0, aaa, z);
+    tcg_out8(s, 0xc0 | (LOWREGMASK(r) << 3) | LOWREGMASK(rm));
+}
+
+/* Output an opcode with a full "rm + (index<<shift) + offset" address mode.
+   We handle either RM and INDEX missing with a negative value.  In 64-bit
+   mode for absolute addresses, ~RM is the size of the immediate operand
+   that will follow the instruction.  */
+
+static void tcg_out_sib_offset(TCGContext *s, int r, int rm, int index,
+                               int shift, intptr_t offset)
+{
+    int mod, len;
+
+    if (index < 0 && rm < 0) {
+        if (TCG_TARGET_REG_BITS == 64) {
+            /* Try for a rip-relative addressing mode.  This has replaced
+               the 32-bit-mode absolute addressing encoding.  */
+            intptr_t pc = (intptr_t)s->code_ptr + 5 + ~rm;
+            intptr_t disp = offset - pc;
+            if (disp == (int32_t)disp) {
+                tcg_out8(s, (LOWREGMASK(r) << 3) | 5);
+                tcg_out32(s, disp);
+                return;
+            }
+
+            /* Try for an absolute address encoding.  This requires the
+               use of the MODRM+SIB encoding and is therefore larger than
+               rip-relative addressing.  */
+            if (offset == (int32_t)offset) {
+                tcg_out8(s, (LOWREGMASK(r) << 3) | 4);
+                tcg_out8(s, (4 << 3) | 5);
+                tcg_out32(s, offset);
+                return;
+            }
+
+            /* ??? The memory isn't directly addressable.  */
+            g_assert_not_reached();
+        } else {
+            /* Absolute address.  */
+            tcg_out8(s, (r << 3) | 5);
+            tcg_out32(s, offset);
+            return;
+        }
+    }
+
+    /* Find the length of the immediate addend.  Note that the encoding
+       that would be used for (%ebp) indicates absolute addressing.  */
+    if (rm < 0) {
+        mod = 0, len = 4, rm = 5;
+    } else if (offset == 0 && LOWREGMASK(rm) != TCG_REG_EBP) {
+        mod = 0, len = 0;
+    } else if (offset == (int8_t)offset) {
+        mod = 0x40, len = 1;
+    } else {
+        mod = 0x80, len = 4;
+    }
+
+    /* Use a single byte MODRM format if possible.  Note that the encoding
+       that would be used for %esp is the escape to the two byte form.  */
+    if (index < 0 && LOWREGMASK(rm) != TCG_REG_ESP) {
+        /* Single byte MODRM format.  */
+        tcg_out8(s, mod | (LOWREGMASK(r) << 3) | LOWREGMASK(rm));
+    } else {
+        /* Two byte MODRM+SIB format.  */
+
+        /* Note that the encoding that would place %esp into the index
+           field indicates no index register.  In 64-bit mode, the REX.X
+           bit counts, so %r12 can be used as the index.  */
+        if (index < 0) {
+            index = 4;
+        } else {
+            tcg_debug_assert(index != TCG_REG_ESP);
+        }
+
+        tcg_out8(s, mod | (LOWREGMASK(r) << 3) | 4);
+        tcg_out8(s, (shift << 6) | (LOWREGMASK(index) << 3) | LOWREGMASK(rm));
+    }
+
+    if (len == 1) {
+        tcg_out8(s, offset);
+    } else if (len == 4) {
+        tcg_out32(s, offset);
+    }
+}
+
+static void tcg_out_modrm_sib_offset(TCGContext *s, int opc, int r, int rm,
+                                     int index, int shift, intptr_t offset)
+{
+    tcg_out_opc(s, opc, r, rm < 0 ? 0 : rm, index < 0 ? 0 : index);
+    tcg_out_sib_offset(s, r, rm, index, shift, offset);
+}
+
+static void tcg_out_vex_modrm_sib_offset(TCGContext *s, int opc, int r, int v,
+                                         int rm, int index, int shift,
+                                         intptr_t offset)
+{
+    tcg_out_vex_opc(s, opc, r, v, rm < 0 ? 0 : rm, index < 0 ? 0 : index);
+    tcg_out_sib_offset(s, r, rm, index, shift, offset);
+}
+
+/* A simplification of the above with no index or shift.  */
+static inline void tcg_out_modrm_offset(TCGContext *s, int opc, int r,
+                                        int rm, intptr_t offset)
+{
+    tcg_out_modrm_sib_offset(s, opc, r, rm, -1, 0, offset);
+}
+
+static inline void tcg_out_vex_modrm_offset(TCGContext *s, int opc, int r,
+                                            int v, int rm, intptr_t offset)
+{
+    tcg_out_vex_modrm_sib_offset(s, opc, r, v, rm, -1, 0, offset);
+}
+
+/* Output an opcode with an expected reference to the constant pool.  */
+static inline void tcg_out_modrm_pool(TCGContext *s, int opc, int r)
+{
+    tcg_out_opc(s, opc, r, 0, 0);
+    /* Absolute for 32-bit, pc-relative for 64-bit.  */
+    tcg_out8(s, LOWREGMASK(r) << 3 | 5);
+    tcg_out32(s, 0);
+}
+
+/* Output an opcode with an expected reference to the constant pool.  */
+static inline void tcg_out_vex_modrm_pool(TCGContext *s, int opc, int r)
+{
+    tcg_out_vex_opc(s, opc, r, 0, 0, 0);
+    /* Absolute for 32-bit, pc-relative for 64-bit.  */
+    tcg_out8(s, LOWREGMASK(r) << 3 | 5);
+    tcg_out32(s, 0);
+}
+
+/* Generate dest op= src.  Uses the same ARITH_* codes as tgen_arithi.  */
+static inline void tgen_arithr(TCGContext *s, int subop, int dest, int src)
+{
+    /* Propagate an opcode prefix, such as P_REXW.  */
+    int ext = subop & ~0x7;
+    subop &= 0x7;
+
+    tcg_out_modrm(s, OPC_ARITH_GvEv + (subop << 3) + ext, dest, src);
+}
+
+static int tcg_fp_prefix(TCGType type)
+{
+    switch (type) {
+        case TCG_TYPE_F32: return P_SIMDF3;
+        case TCG_TYPE_F64: return P_SIMDF2;
+        default          : assert_not_reached();
+    }
+}
+
+static bool tcg_fp_is_vector(TCGType type) { return type == TCG_TYPE_V64 || type == TCG_TYPE_V128; }
+
+/* ss/sd for the scalar types, ps/pd for the vector ones. */
+static int tcg_fp_prefix_vece(TCGType type, unsigned vece)
+{
+    if (tcg_fp_is_vector(type)) { return vece == MO_64 ? P_DATA16 : 0; }
+    return tcg_fp_prefix(type);
+}
+
+/* VEX when available, to avoid SSE/AVX transition penalties. */
+static void tcg_out_sse_move(TCGContext* s, int opc, TCGReg r, TCGReg rm)
+{
+    if (have_avx1) { tcg_out_vex_modrm(s, opc, r, 0, rm); }
+    else {
+        tcg_out_modrm(s, opc, r, rm);
+    }
+}
+
+static void tcg_out_sse_unary(TCGContext* s, int opc, TCGReg r, TCGReg rm)
+{
+    if (have_avx1) { tcg_out_vex_modrm(s, opc, r, rm, rm); }
+    else {
+        tcg_out_modrm(s, opc, r, rm);
+    }
+}
+
+/* The legacy form is destructive: the constraint ties r to v. */
+static void tcg_out_sse_binary(TCGContext* s, int opc, TCGReg r, TCGReg v, TCGReg rm)
+{
+    if (have_avx1) { tcg_out_vex_modrm(s, opc, r, v, rm); }
+    else {
+        tcg_debug_assert(r == v);
+        tcg_out_modrm(s, opc, r, rm);
+    }
+}
+
+static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg)
+{
+    int rexw = 0;
+
+    if (arg == ret) {
+        return true;
+    }
+    switch (type) {
+    case TCG_TYPE_I64:
+        rexw = P_REXW;
+        /* fallthru */
+    case TCG_TYPE_I32:
+        if (ret < 16) {
+            if (arg < 16) {
+                tcg_out_modrm(s, OPC_MOVL_GvEv + rexw, ret, arg);
+            } else {
+                tcg_out_vex_modrm(s, OPC_MOVD_EyVy + rexw, arg, 0, ret);
+            }
+        } else {
+            if (arg < 16) {
+                tcg_out_vex_modrm(s, OPC_MOVD_VyEy + rexw, ret, 0, arg);
+            } else {
+                tcg_out_vex_modrm(s, OPC_MOVQ_VqWq, ret, 0, arg);
+            }
+        }
+        break;
+
+    case TCG_TYPE_F16:
+    case TCG_TYPE_F32:
+    case TCG_TYPE_F64:
+        tcg_debug_assert(ret >= 16 && arg >= 16);
+        tcg_out_sse_move(s, OPC_MOVAPS, ret, arg);
+        break;
+    case TCG_TYPE_V64:
+        tcg_debug_assert(ret >= 16 && arg >= 16);
+        tcg_out_vex_modrm(s, OPC_MOVQ_VqWq, ret, 0, arg);
+        break;
+    case TCG_TYPE_V128:
+        tcg_debug_assert(ret >= 16 && arg >= 16);
+        tcg_out_vex_modrm(s, OPC_MOVDQA_VxWx, ret, 0, arg);
+        break;
+    case TCG_TYPE_V256:
+        tcg_debug_assert(ret >= 16 && arg >= 16);
+        tcg_out_vex_modrm(s, OPC_MOVDQA_VxWx | P_VEXL, ret, 0, arg);
+        break;
+
+    default:
+        g_assert_not_reached();
+    }
+    return true;
+}
+
+static const int avx2_dup_insn[4] = {
+    OPC_VPBROADCASTB, OPC_VPBROADCASTW,
+    OPC_VPBROADCASTD, OPC_VPBROADCASTQ,
+};
+
+static bool tcg_out_dup_vec(TCGContext *s, TCGType type, unsigned vece,
+                            TCGReg r, TCGReg a)
+{
+    /*
+     * As tcg_out_dupm_vec, the upper half of a V64 zero. Lane 1 of a may
+     * hold anything (the high half of a 64-bit input), so broadcast first.
+     */
+    if (type == TCG_TYPE_V64 && vece >= MO_32) {
+        if (vece == MO_32) {
+            tcg_out_vex_modrm(s, OPC_PSHUFD, r, 0, a);
+            tcg_out8(s, 0); /* [x, x, x, x] */
+            a = r;
+        }
+        tcg_out_vex_modrm(s, OPC_MOVQ_VqWq, r, 0, a); /* [x, x, 0, 0] */
+        return true;
+    }
+    if (have_avx2) {
+        tcg_out_vex_modrm_type(s, avx2_dup_insn[vece], r, 0, a, type);
+    } else {
+        switch (vece) {
+        case MO_8:
+            /* ??? With zero in a register, use PSHUFB.  */
+            tcg_out_vex_modrm(s, OPC_PUNPCKLBW, r, a, a);
+            a = r;
+            /* FALLTHRU */
+        case MO_16:
+            tcg_out_vex_modrm(s, OPC_PUNPCKLWD, r, a, a);
+            a = r;
+            /* FALLTHRU */
+        case MO_32:
+            tcg_out_vex_modrm(s, OPC_PSHUFD, r, 0, a);
+            /* imm8 operand: all output lanes selected from input lane 0.  */
+            tcg_out8(s, 0);
+            break;
+        case MO_64:
+            tcg_out_vex_modrm(s, OPC_PUNPCKLQDQ, r, a, a);
+            break;
+        default:
+            g_assert_not_reached();
+        }
+    }
+    return true;
+}
+
+static bool tcg_out_dupm_vec(TCGContext *s, TCGType type, unsigned vece,
+                             TCGReg r, TCGReg base, intptr_t offset)
+{
+    /*
+     * The upper half of a V64 stays zero: the packed FP ops compute it too,
+     * and must not raise.
+     */
+    if (type == TCG_TYPE_V64 && vece >= MO_32) {
+        tcg_out_vex_modrm_offset(s, vece == MO_64 ? OPC_MOVQ_VqWq
+                                                  : OPC_MOVD_VyEy,
+                                 r, 0, base, offset);
+        if (vece == MO_32) {
+            tcg_out_vex_modrm(s, OPC_PSHUFD, r, 0, r);
+            tcg_out8(s, 0x50); /* [x, x, 0, 0] */
+        }
+        return true;
+    }
+    if (have_avx2) {
+        int vex_l = (type == TCG_TYPE_V256 ? P_VEXL : 0);
+        tcg_out_vex_modrm_offset(s, avx2_dup_insn[vece] + vex_l,
+                                 r, 0, base, offset);
+    } else {
+        switch (vece) {
+        case MO_64:
+            tcg_out_vex_modrm_offset(s, OPC_MOVDDUP, r, 0, base, offset);
+            break;
+        case MO_32:
+            tcg_out_vex_modrm_offset(s, OPC_VBROADCASTSS, r, 0, base, offset);
+            break;
+        case MO_16:
+            tcg_out_vex_modrm_offset(s, OPC_VPINSRW, r, r, base, offset);
+            tcg_out8(s, 0); /* imm8 */
+            tcg_out_dup_vec(s, type, vece, r, r);
+            break;
+        case MO_8:
+            tcg_out_vex_modrm_offset(s, OPC_VPINSRB, r, r, base, offset);
+            tcg_out8(s, 0); /* imm8 */
+            tcg_out_dup_vec(s, type, vece, r, r);
+            break;
+        default:
+            g_assert_not_reached();
+        }
+    }
+    return true;
+}
+
+static void tcg_out_fp_movi(TCGContext *s, TCGReg ret, int64_t arg)
+{
+    if (arg == 0) {
+        tcg_out_sse_binary(s, OPC_PXOR, ret, ret, ret);
+        return;
+    }
+    if (have_avx1) {
+        tcg_out_vex_modrm_pool(s, OPC_MOVQ_VqWq, ret);
+    } else {
+        tcg_out_modrm_pool(s, OPC_MOVQ_VqWq, ret);
+    }
+    new_pool_label(s, arg, R_386_PC32, s->code_ptr - 4, -4);
+}
+
+static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece,
+                             TCGReg ret, int64_t arg)
+{
+    int vex_l = (type == TCG_TYPE_V256 ? P_VEXL : 0);
+
+    if (type == TCG_TYPE_F16 || type == TCG_TYPE_F32 ||
+        type == TCG_TYPE_F64) {
+        tcg_out_fp_movi(s, ret, arg);
+        return;
+    }
+    if (arg == 0) {
+        tcg_out_vex_modrm(s, OPC_PXOR, ret, ret, ret);
+        return;
+    }
+    /* All-ones in the upper half of a V64 would be NaNs to the FP ops. */
+    if (arg == -1 && type != TCG_TYPE_V64) {
+        tcg_out_vex_modrm(s, OPC_PCMPEQB + vex_l, ret, ret, ret);
+        return;
+    }
+
+    if (TCG_TARGET_REG_BITS == 32 && vece < MO_64) {
+        if (have_avx2) {
+            tcg_out_vex_modrm_pool(s, OPC_VPBROADCASTD + vex_l, ret);
+        } else {
+            tcg_out_vex_modrm_pool(s, OPC_VBROADCASTSS, ret);
+        }
+        new_pool_label(s, arg, R_386_32, s->code_ptr - 4, 0);
+    } else {
+        if (type == TCG_TYPE_V64) {
+            tcg_out_vex_modrm_pool(s, OPC_MOVQ_VqWq, ret);
+        } else if (have_avx2) {
+            tcg_out_vex_modrm_pool(s, OPC_VPBROADCASTQ + vex_l, ret);
+        } else {
+            tcg_out_vex_modrm_pool(s, OPC_MOVDDUP, ret);
+        }
+        if (TCG_TARGET_REG_BITS == 64) {
+            new_pool_label(s, arg, R_386_PC32, s->code_ptr - 4, -4);
+        } else {
+            new_pool_l2(s, R_386_32, s->code_ptr - 4, 0, arg, arg >> 32);
+        }
+    }
+}
+
+static void tcg_out_movi_vec(TCGContext *s, TCGType type,
+                             TCGReg ret, tcg_target_long arg)
+{
+    if (arg == 0) {
+        tcg_out_vex_modrm(s, OPC_PXOR, ret, ret, ret);
+        return;
+    }
+    if (arg == -1) {
+        tcg_out_vex_modrm(s, OPC_PCMPEQB, ret, ret, ret);
+        return;
+    }
+
+    int rexw = (type == TCG_TYPE_I32 ? 0 : P_REXW);
+    tcg_out_vex_modrm_pool(s, OPC_MOVD_VyEy + rexw, ret);
+    if (TCG_TARGET_REG_BITS == 64) {
+        new_pool_label(s, arg, R_386_PC32, s->code_ptr - 4, -4);
+    } else {
+        new_pool_label(s, arg, R_386_32, s->code_ptr - 4, 0);
+    }
+}
+
+static void tcg_out_movi_int(TCGContext *s, TCGType type,
+                             TCGReg ret, tcg_target_long arg)
+{
+    tcg_target_long diff;
+
+    if (arg == 0 && !s->carry_live) {
+        tgen_arithr(s, ARITH_XOR, ret, ret);
+        return;
+    }
+    if (arg == (uint32_t)arg || type == TCG_TYPE_I32) {
+        tcg_out_opc(s, OPC_MOVL_Iv + LOWREGMASK(ret), 0, ret, 0);
+        tcg_out32(s, arg);
+        return;
+    }
+    if (arg == (int32_t)arg) {
+        tcg_out_modrm(s, OPC_MOVL_EvIz + P_REXW, 0, ret);
+        tcg_out32(s, arg);
+        return;
+    }
+
+    /* Try a 7 byte pc-relative lea before the 10 byte movq.  */
+    diff = tcg_pcrel_diff(s, (const void *)arg) - 7;
+    if (diff == (int32_t)diff) {
+        tcg_out_opc(s, OPC_LEA | P_REXW, ret, 0, 0);
+        tcg_out8(s, (LOWREGMASK(ret) << 3) | 5);
+        tcg_out32(s, diff);
+        return;
+    }
+
+    tcg_out_opc(s, OPC_MOVL_Iv + P_REXW + LOWREGMASK(ret), 0, ret, 0);
+    tcg_out64(s, arg);
+}
+
+static void tcg_out_movi(TCGContext *s, TCGType type,
+                         TCGReg ret, tcg_target_long arg)
+{
+    switch (type) {
+    case TCG_TYPE_I32:
+#if TCG_TARGET_REG_BITS == 64
+    case TCG_TYPE_I64:
+#endif
+        if (ret < 16) {
+            tcg_out_movi_int(s, type, ret, arg);
+        } else {
+            tcg_out_movi_vec(s, type, ret, arg);
+        }
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static bool tcg_out_xchg(TCGContext *s, TCGType type, TCGReg r1, TCGReg r2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_XCHG_EvGv + rexw, r1, r2);
+    return true;
+}
+
+static void tcg_out_addi_ptr(TCGContext *s, TCGReg rd, TCGReg rs,
+                             tcg_target_long imm)
+{
+    /* This function is only used for passing structs by reference. */
+    tcg_debug_assert(imm == (int32_t)imm);
+    tcg_out_modrm_offset(s, OPC_LEA | P_REXW, rd, rs, imm);
+}
+
+static inline void tcg_out_pushi(TCGContext *s, tcg_target_long val)
+{
+    if (val == (int8_t)val) {
+        tcg_out_opc(s, OPC_PUSH_Ib, 0, 0, 0);
+        tcg_out8(s, val);
+    } else if (val == (int32_t)val) {
+        tcg_out_opc(s, OPC_PUSH_Iv, 0, 0, 0);
+        tcg_out32(s, val);
+    } else {
+        g_assert_not_reached();
+    }
+}
+
+static void tcg_out_mb(TCGContext *s, unsigned a0)
+{
+    /* Given the strength of x86 memory ordering, we only need care for
+       store-load ordering.  Experimentally, "lock orl $0,0(%esp)" is
+       faster than "mfence", so don't bother with the sse insn.  */
+    if (a0 & TCG_MO_ST_LD) {
+        tcg_out8(s, 0xf0);
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb, ARITH_OR, TCG_REG_ESP, 0);
+        tcg_out8(s, 0);
+    }
+}
+
+static inline void tcg_out_push(TCGContext *s, int reg)
+{
+    tcg_out_opc(s, OPC_PUSH_r32 + LOWREGMASK(reg), 0, reg, 0);
+}
+
+static inline void tcg_out_pop(TCGContext *s, int reg)
+{
+    tcg_out_opc(s, OPC_POP_r32 + LOWREGMASK(reg), 0, reg, 0);
+}
+
+static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret,
+                       TCGReg arg1, intptr_t arg2)
+{
+    switch (type) {
+    case TCG_TYPE_F16:
+        /* Zero-extended, as the conversions read four lanes. */
+        tcg_debug_assert(ret >= 16 && have_avx1);
+        tcg_out_vex_modrm(s, OPC_PXOR, ret, ret, ret);
+        tcg_out_vex_modrm_offset(s, OPC_PINSRW, ret, ret, arg1, arg2);
+        tcg_out8(s, 0);
+        break;
+    case TCG_TYPE_F32:
+    case TCG_TYPE_F64:
+        tcg_debug_assert(ret >= 16);
+        if (have_avx1) {
+            tcg_out_vex_modrm_offset(s, OPC_MOVS_VxWx | tcg_fp_prefix(type),
+                                     ret, 0, arg1, arg2);
+        } else {
+            tcg_out_modrm_offset(s, OPC_MOVS_VxWx | tcg_fp_prefix(type),
+                                 ret, arg1, arg2);
+        }
+        break;
+    case TCG_TYPE_I32:
+        if (ret < 16) {
+            tcg_out_modrm_offset(s, OPC_MOVL_GvEv, ret, arg1, arg2);
+        } else {
+            tcg_out_vex_modrm_offset(s, OPC_MOVD_VyEy, ret, 0, arg1, arg2);
+        }
+        break;
+    case TCG_TYPE_I64:
+        if (ret < 16) {
+            tcg_out_modrm_offset(s, OPC_MOVL_GvEv | P_REXW, ret, arg1, arg2);
+            break;
+        }
+        /* FALLTHRU */
+    case TCG_TYPE_V64:
+        /* There is no instruction that can validate 8-byte alignment.  */
+        tcg_debug_assert(ret >= 16);
+        tcg_out_vex_modrm_offset(s, OPC_MOVQ_VqWq, ret, 0, arg1, arg2);
+        break;
+    case TCG_TYPE_V128:
+        /*
+         * The gvec infrastructure is asserts that v128 vector loads
+         * and stores use a 16-byte aligned offset.  Validate that the
+         * final pointer is aligned by using an insn that will SIGSEGV.
+         */
+        tcg_debug_assert(ret >= 16);
+        tcg_out_vex_modrm_offset(s, OPC_MOVDQA_VxWx, ret, 0, arg1, arg2);
+        break;
+    case TCG_TYPE_V256:
+        /*
+         * The gvec infrastructure only requires 16-byte alignment,
+         * so here we must use an unaligned load.
+         */
+        tcg_debug_assert(ret >= 16);
+        tcg_out_vex_modrm_offset(s, OPC_MOVDQU_VxWx | P_VEXL,
+                                 ret, 0, arg1, arg2);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void tcg_out_st(TCGContext *s, TCGType type, TCGReg arg,
+                       TCGReg arg1, intptr_t arg2)
+{
+    switch (type) {
+    case TCG_TYPE_F16:
+        tcg_debug_assert(arg >= 16 && have_avx1);
+        tcg_out_vex_modrm_offset(s, OPC_PEXTRW_Mem, arg, 0, arg1, arg2);
+        tcg_out8(s, 0);
+        break;
+    case TCG_TYPE_F32:
+    case TCG_TYPE_F64:
+        tcg_debug_assert(arg >= 16);
+        if (have_avx1) {
+            tcg_out_vex_modrm_offset(s, OPC_MOVS_WxVx | tcg_fp_prefix(type),
+                                     arg, 0, arg1, arg2);
+        } else {
+            tcg_out_modrm_offset(s, OPC_MOVS_WxVx | tcg_fp_prefix(type),
+                                 arg, arg1, arg2);
+        }
+        break;
+    case TCG_TYPE_I32:
+        if (arg < 16) {
+            tcg_out_modrm_offset(s, OPC_MOVL_EvGv, arg, arg1, arg2);
+        } else {
+            tcg_out_vex_modrm_offset(s, OPC_MOVD_EyVy, arg, 0, arg1, arg2);
+        }
+        break;
+    case TCG_TYPE_I64:
+        if (arg < 16) {
+            tcg_out_modrm_offset(s, OPC_MOVL_EvGv | P_REXW, arg, arg1, arg2);
+            break;
+        }
+        /* FALLTHRU */
+    case TCG_TYPE_V64:
+        /* There is no instruction that can validate 8-byte alignment.  */
+        tcg_debug_assert(arg >= 16);
+        tcg_out_vex_modrm_offset(s, OPC_MOVQ_WqVq, arg, 0, arg1, arg2);
+        break;
+    case TCG_TYPE_V128:
+        /*
+         * The gvec infrastructure is asserts that v128 vector loads
+         * and stores use a 16-byte aligned offset.  Validate that the
+         * final pointer is aligned by using an insn that will SIGSEGV.
+         *
+         * This specific instance is also used by TCG_CALL_RET_BY_VEC,
+         * for _WIN64, which must have SSE2 but may not have AVX.
+         */
+        tcg_debug_assert(arg >= 16);
+        if (have_avx1) {
+            tcg_out_vex_modrm_offset(s, OPC_MOVDQA_WxVx, arg, 0, arg1, arg2);
+        } else {
+            tcg_out_modrm_offset(s, OPC_MOVDQA_WxVx, arg, arg1, arg2);
+        }
+        break;
+    case TCG_TYPE_V256:
+        /*
+         * The gvec infrastructure only requires 16-byte alignment,
+         * so here we must use an unaligned store.
+         */
+        tcg_debug_assert(arg >= 16);
+        tcg_out_vex_modrm_offset(s, OPC_MOVDQU_WxVx | P_VEXL,
+                                 arg, 0, arg1, arg2);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static bool tcg_out_sti(TCGContext *s, TCGType type, TCGArg val,
+                        TCGReg base, intptr_t ofs)
+{
+    int rexw = 0;
+    if (TCG_TARGET_REG_BITS == 64 && type == TCG_TYPE_I64) {
+        if (val != (int32_t)val) {
+            return false;
+        }
+        rexw = P_REXW;
+    } else if (type != TCG_TYPE_I32) {
+        return false;
+    }
+    tcg_out_modrm_offset(s, OPC_MOVL_EvIz | rexw, 0, base, ofs);
+    tcg_out32(s, val);
+    return true;
+}
+
+#if TCG_TARGET_REG_BITS == 64
+#define TCG_TARGET_HAS_addi_global 1
+static bool tcg_out_addi_global(TCGContext *s, TCGReg base, intptr_t ofs,
+                                int64_t imm)
+{
+    if (imm == (int8_t)imm) {
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb | P_REXW, ARITH_ADD, base, ofs);
+        tcg_out8(s, imm);
+    } else if (imm == (int32_t)imm) {
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIz | P_REXW, ARITH_ADD, base, ofs);
+        tcg_out32(s, imm);
+    } else {
+        return false;
+    }
+    return true;
+}
+#endif
+
+static void tcg_out_shifti(TCGContext *s, int subopc, int reg, int count)
+{
+    /* Propagate an opcode prefix, such as P_DATA16.  */
+    int ext = subopc & ~0x7;
+    subopc &= 0x7;
+
+    if (count == 1) {
+        tcg_out_modrm(s, OPC_SHIFT_1 + ext, subopc, reg);
+    } else {
+        tcg_out_modrm(s, OPC_SHIFT_Ib + ext, subopc, reg);
+        tcg_out8(s, count);
+    }
+}
+
+static inline void tcg_out_bswap32(TCGContext *s, int reg)
+{
+    tcg_out_opc(s, OPC_BSWAP + LOWREGMASK(reg), 0, reg, 0);
+}
+
+static inline void tcg_out_rolw_8(TCGContext *s, int reg)
+{
+    tcg_out_shifti(s, SHIFT_ROL + P_DATA16, reg, 8);
+}
+
+static void tcg_out_ext8u(TCGContext *s, TCGReg dest, TCGReg src)
+{
+    if (TCG_TARGET_REG_BITS == 32 && src >= 4) {
+        tcg_out_mov(s, TCG_TYPE_I32, dest, src);
+        if (dest >= 4) {
+            tcg_out_modrm(s, OPC_ARITH_EvIz, ARITH_AND, dest);
+            tcg_out32(s, 0xff);
+            return;
+        }
+        src = dest;
+    }
+    tcg_out_modrm(s, OPC_MOVZBL + P_REXB_RM, dest, src);
+}
+
+static void tcg_out_ext8s(TCGContext *s, TCGType type, TCGReg dest, TCGReg src)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (TCG_TARGET_REG_BITS == 32 && src >= 4) {
+        tcg_out_mov(s, TCG_TYPE_I32, dest, src);
+        if (dest >= 4) {
+            tcg_out_shifti(s, SHIFT_SHL, dest, 24);
+            tcg_out_shifti(s, SHIFT_SAR, dest, 24);
+            return;
+        }
+        src = dest;
+    }
+    tcg_out_modrm(s, OPC_MOVSBL + P_REXB_RM + rexw, dest, src);
+}
+
+static void tcg_out_ext16u(TCGContext *s, TCGReg dest, TCGReg src)
+{
+    /* movzwl */
+    tcg_out_modrm(s, OPC_MOVZWL, dest, src);
+}
+
+static void tcg_out_ext16s(TCGContext *s, TCGType type, TCGReg dest, TCGReg src)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    /* movsw[lq] */
+    tcg_out_modrm(s, OPC_MOVSWL + rexw, dest, src);
+}
+
+static void tcg_out_ext32u(TCGContext *s, TCGReg dest, TCGReg src)
+{
+    /* 32-bit mov zero extends.  */
+    tcg_out_modrm(s, OPC_MOVL_GvEv, dest, src);
+}
+
+static void tcg_out_ext32s(TCGContext *s, TCGReg dest, TCGReg src)
+{
+    tcg_debug_assert(TCG_TARGET_REG_BITS == 64);
+    tcg_out_modrm(s, OPC_MOVSLQ, dest, src);
+}
+
+static void tcg_out_exts_i32_i64(TCGContext *s, TCGReg dest, TCGReg src)
+{
+    tcg_out_ext32s(s, dest, src);
+}
+
+static void tcg_out_extu_i32_i64(TCGContext *s, TCGReg dest, TCGReg src)
+{
+    if (dest != src) {
+        tcg_out_ext32u(s, dest, src);
+    }
+}
+
+static void tcg_out_extrl_i64_i32(TCGContext *s, TCGReg dest, TCGReg src)
+{
+    tcg_out_ext32u(s, dest, src);
+}
+
+static inline void tcg_out_bswap64(TCGContext *s, int reg)
+{
+    tcg_out_opc(s, OPC_BSWAP + P_REXW + LOWREGMASK(reg), 0, reg, 0);
+}
+
+static void tgen_arithi(TCGContext *s, int c, int r0,
+                        tcg_target_long val, int cf)
+{
+    int rexw = 0;
+
+    if (TCG_TARGET_REG_BITS == 64) {
+        rexw = c & -8;
+        c &= 7;
+    }
+
+    switch (c) {
+    case ARITH_ADD:
+    case ARITH_SUB:
+        if (!cf) {
+            /*
+             * ??? While INC is 2 bytes shorter than ADDL $1, they also induce
+             * partial flags update stalls on Pentium4 and are not recommended
+             * by current Intel optimization manuals.
+             */
+            if (val == 1 || val == -1) {
+                int is_inc = (c == ARITH_ADD) ^ (val < 0);
+                if (TCG_TARGET_REG_BITS == 64) {
+                    /*
+                     * The single-byte increment encodings are re-tasked
+                     * as the REX prefixes.  Use the MODRM encoding.
+                     */
+                    tcg_out_modrm(s, OPC_GRP5 + rexw,
+                                  (is_inc ? EXT5_INC_Ev : EXT5_DEC_Ev), r0);
+                } else {
+                    tcg_out8(s, (is_inc ? OPC_INC_r32 : OPC_DEC_r32) + r0);
+                }
+                return;
+            }
+            if (val == 128) {
+                /*
+                 * Facilitate using an 8-bit immediate.  Carry is inverted
+                 * by this transformation, so do it only if cf == 0.
+                 */
+                c ^= ARITH_ADD ^ ARITH_SUB;
+                val = -128;
+            }
+        }
+        break;
+
+    case ARITH_AND:
+        if (TCG_TARGET_REG_BITS == 64) {
+            if (val == 0xffffffffu) {
+                tcg_out_ext32u(s, r0, r0);
+                return;
+            }
+            if (val == (uint32_t)val) {
+                /* AND with no high bits set can use a 32-bit operation.  */
+                rexw = 0;
+            }
+        }
+        if (val == 0xffu && (r0 < 4 || TCG_TARGET_REG_BITS == 64)) {
+            tcg_out_ext8u(s, r0, r0);
+            return;
+        }
+        if (val == 0xffffu) {
+            tcg_out_ext16u(s, r0, r0);
+            return;
+        }
+        break;
+
+    case ARITH_OR:
+    case ARITH_XOR:
+        if (val >= 0x80 && val <= 0xff
+            && (r0 < 4 || TCG_TARGET_REG_BITS == 64)) {
+            tcg_out_modrm(s, OPC_ARITH_EbIb + P_REXB_RM, c, r0);
+            tcg_out8(s, val);
+            return;
+        }
+        break;
+    }
+
+    if (val == (int8_t)val) {
+        tcg_out_modrm(s, OPC_ARITH_EvIb + rexw, c, r0);
+        tcg_out8(s, val);
+        return;
+    }
+    if (rexw == 0 || val == (int32_t)val) {
+        tcg_out_modrm(s, OPC_ARITH_EvIz + rexw, c, r0);
+        tcg_out32(s, val);
+        return;
+    }
+
+    g_assert_not_reached();
+}
+
+static void tcg_out_addi(TCGContext *s, int reg, tcg_target_long val)
+{
+    if (val != 0) {
+        tgen_arithi(s, ARITH_ADD + P_REXW, reg, val, 0);
+    }
+}
+
+/* Set SMALL to force a short forward branch.  */
+static void tcg_out_jxx(TCGContext *s, int opc, TCGLabel *l, bool small)
+{
+    int32_t val, val1;
+
+    if (l->has_value) {
+        val = tcg_pcrel_diff(s, l->u.value_ptr);
+        val1 = val - 2;
+        if ((int8_t)val1 == val1) {
+            if (opc == -1) {
+                tcg_out8(s, OPC_JMP_short);
+            } else {
+                tcg_out8(s, OPC_JCC_short + opc);
+            }
+            tcg_out8(s, val1);
+        } else {
+            tcg_debug_assert(!small);
+            if (opc == -1) {
+                tcg_out8(s, OPC_JMP_long);
+                tcg_out32(s, val - 5);
+            } else {
+                tcg_out_opc(s, OPC_JCC_long + opc, 0, 0, 0);
+                tcg_out32(s, val - 6);
+            }
+        }
+    } else if (small) {
+        if (opc == -1) {
+            tcg_out8(s, OPC_JMP_short);
+        } else {
+            tcg_out8(s, OPC_JCC_short + opc);
+        }
+        tcg_out_reloc(s, s->code_ptr, R_386_PC8, l, -1);
+        s->code_ptr += 1;
+    } else {
+        if (opc == -1) {
+            tcg_out8(s, OPC_JMP_long);
+        } else {
+            tcg_out_opc(s, OPC_JCC_long + opc, 0, 0, 0);
+        }
+        tcg_out_reloc(s, s->code_ptr, R_386_PC32, l, -4);
+        s->code_ptr += 4;
+    }
+}
+
+static void tcg_out_br(TCGContext *s, TCGLabel *l)
+{
+    tcg_out_jxx(s, JCC_JMP, l, 0);
+}
+
+static int tcg_out_cmp(TCGContext *s, TCGCond cond, TCGArg arg1,
+                       TCGArg arg2, int const_arg2, int rexw)
+{
+    int jz, js;
+
+    if (!is_tst_cond(cond)) {
+        if (!const_arg2) {
+            tgen_arithr(s, ARITH_CMP + rexw, arg1, arg2);
+        } else if (arg2 == 0) {
+            tcg_out_modrm(s, OPC_TESTL + rexw, arg1, arg1);
+        } else if (x64_jit_extra && arg1 == TCG_REG_EAX &&
+                   (tcg_target_long)arg2 != (int8_t)arg2) {
+            tcg_debug_assert(!rexw || arg2 == (int32_t)arg2);
+            tcg_out_opc(s, OPC_CMP_eAXIz | rexw, 0, 0, 0);
+            tcg_out32(s, arg2);
+        } else {
+            tcg_debug_assert(!rexw || arg2 == (int32_t)arg2);
+            tgen_arithi(s, ARITH_CMP + rexw, arg1, arg2, 0);
+        }
+        return tcg_cond_to_jcc[cond];
+    }
+
+    jz = tcg_cond_to_jcc[cond];
+    js = (cond == TCG_COND_TSTNE ? JCC_JS : JCC_JNS);
+
+    if (!const_arg2) {
+        tcg_out_modrm(s, OPC_TESTL + rexw, arg1, arg2);
+        return jz;
+    }
+
+    if (arg2 <= 0xff && (TCG_TARGET_REG_BITS == 64 || arg1 < 4)) {
+        if (arg2 == 0x80) {
+            tcg_out_modrm(s, OPC_TESTB | P_REXB_R, arg1, arg1);
+            return js;
+        }
+        if (arg2 == 0xff) {
+            tcg_out_modrm(s, OPC_TESTB | P_REXB_R, arg1, arg1);
+            return jz;
+        }
+        if (x64_jit_extra && arg1 == TCG_REG_EAX) {
+            tcg_out8(s, OPC_TEST_ALIb);
+        } else {
+            tcg_out_modrm(s, OPC_GRP3_Eb | P_REXB_RM, EXT3_TESTi, arg1);
+        }
+        tcg_out8(s, arg2);
+        return jz;
+    }
+
+    if ((arg2 & ~0xff00) == 0 && arg1 < 4) {
+        if (arg2 == 0x8000) {
+            tcg_out_modrm(s, OPC_TESTB, arg1 + 4, arg1 + 4);
+            return js;
+        }
+        if (arg2 == 0xff00) {
+            tcg_out_modrm(s, OPC_TESTB, arg1 + 4, arg1 + 4);
+            return jz;
+        }
+        tcg_out_modrm(s, OPC_GRP3_Eb, EXT3_TESTi, arg1 + 4);
+        tcg_out8(s, arg2 >> 8);
+        return jz;
+    }
+
+    if (arg2 == 0xffff) {
+        tcg_out_modrm(s, OPC_TESTL | P_DATA16, arg1, arg1);
+        return jz;
+    }
+    if (arg2 == 0xffffffffu) {
+        tcg_out_modrm(s, OPC_TESTL, arg1, arg1);
+        return jz;
+    }
+
+    if (is_power_of_2(rexw ? arg2 : (uint32_t)arg2)) {
+        int jc = (cond == TCG_COND_TSTNE ? JCC_JB : JCC_JAE);
+        int sh = ctz64(arg2);
+
+        rexw = (sh & 32 ? P_REXW : 0);
+        if ((sh & 31) == 31) {
+            tcg_out_modrm(s, OPC_TESTL | rexw, arg1, arg1);
+            return js;
+        } else {
+            tcg_out_modrm(s, OPC_GRPBT | rexw, OPC_GRPBT_BT, arg1);
+            tcg_out8(s, sh);
+            return jc;
+        }
+    }
+
+    if (rexw) {
+        if (arg2 == (uint32_t)arg2) {
+            rexw = 0;
+        } else {
+            tcg_debug_assert(arg2 == (int32_t)arg2);
+        }
+    }
+    if (x64_jit_extra && arg1 == TCG_REG_EAX) {
+        tcg_out_opc(s, OPC_TEST_eAXIz | rexw, 0, 0, 0);
+    } else {
+        tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_TESTi, arg1);
+    }
+    tcg_out32(s, arg2);
+    return jz;
+}
+
+static void tcg_out_brcond(TCGContext *s, int rexw, TCGCond cond,
+                           TCGArg arg1, TCGArg arg2, int const_arg2,
+                           TCGLabel *label, bool small)
+{
+    int jcc = tcg_out_cmp(s, cond, arg1, arg2, const_arg2, rexw);
+    tcg_out_jxx(s, jcc, label, small);
+}
+
+static void tgen_brcond(TCGContext *s, TCGType type, TCGCond cond,
+                        TCGReg arg1, TCGReg arg2, TCGLabel *label)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_brcond(s, rexw, cond, arg1, arg2, false, label, false);
+}
+
+static void tgen_brcondi(TCGContext *s, TCGType type, TCGCond cond,
+                         TCGReg arg1, tcg_target_long arg2, TCGLabel *label)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_brcond(s, rexw, cond, arg1, arg2, true, label, false);
+}
+
+static const TCGOutOpBrcond outop_brcond = {
+    .base.static_constraint = C_O0_I2(r, reT),
+    .out_rr = tgen_brcond,
+    .out_ri = tgen_brcondi,
+};
+
+static void tcg_out_brcond2(TCGContext *s, TCGCond cond, TCGReg al,
+                            TCGReg ah, TCGArg bl, bool blconst,
+                            TCGArg bh, bool bhconst,
+                            TCGLabel *label_this, bool small)
+{
+    TCGLabel *label_next = gen_new_label();
+
+    switch (cond) {
+    case TCG_COND_EQ:
+    case TCG_COND_TSTEQ:
+        tcg_out_brcond(s, 0, tcg_invert_cond(cond),
+                       al, bl, blconst, label_next, true);
+        tcg_out_brcond(s, 0, cond, ah, bh, bhconst, label_this, small);
+        break;
+
+    case TCG_COND_NE:
+    case TCG_COND_TSTNE:
+        tcg_out_brcond(s, 0, cond, al, bl, blconst, label_this, small);
+        tcg_out_brcond(s, 0, cond, ah, bh, bhconst, label_this, small);
+        break;
+
+    default:
+        tcg_out_brcond(s, 0, tcg_high_cond(cond),
+                       ah, bh, bhconst, label_this, small);
+        tcg_out_jxx(s, JCC_JNE, label_next, 1);
+        tcg_out_brcond(s, 0, tcg_unsigned_cond(cond),
+                       al, bl, blconst, label_this, small);
+        break;
+    }
+    tcg_out_label(s, label_next);
+}
+
+static void tgen_brcond2(TCGContext *s, TCGCond cond, TCGReg al,
+                         TCGReg ah, TCGArg bl, bool blconst,
+                         TCGArg bh, bool bhconst, TCGLabel *l)
+{
+    tcg_out_brcond2(s, cond, al, ah, bl, blconst, bh, bhconst, l, false);
+}
+
+#if TCG_TARGET_REG_BITS != 32
+__attribute__((unused))
+#endif
+static const TCGOutOpBrcond2 outop_brcond2 = {
+    .base.static_constraint = C_O0_I4(r, r, ri, ri),
+    .out = tgen_brcond2,
+};
+
+static void tcg_out_setcond(TCGContext *s, TCGType type, TCGCond cond,
+                            TCGReg dest, TCGReg arg1, TCGArg arg2,
+                            bool const_arg2, bool neg)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    int cmp_rexw = rexw;
+    bool inv = false;
+    bool cleared;
+    int jcc;
+
+    switch (cond) {
+    case TCG_COND_NE:
+        inv = true;
+        /* fall through */
+    case TCG_COND_EQ:
+        if (x64_jit_extra && neg && dest == arg1) {
+            /* The difference is zero iff the operands match. NEG sets
+             * carry for nonzero, CMP against one sets it for zero. */
+            if (!const_arg2) {
+                tgen_arithr(s, ARITH_SUB + rexw, dest, arg2);
+            } else if (arg2 != 0) {
+                tgen_arithi(s, ARITH_SUB + rexw, dest, arg2, 0);
+            }
+            if (inv) {
+                tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NEG, dest);
+            } else {
+                tgen_arithi(s, ARITH_CMP + rexw, dest, 1, 0);
+            }
+            tgen_arithr(s, ARITH_SBB + rexw, dest, dest);
+            return;
+        }
+        /* If arg2 is 0, convert to LTU/GEU vs 1. */
+        if (const_arg2 && arg2 == 0) {
+            arg2 = 1;
+            goto do_ltu;
+        }
+        break;
+
+    case TCG_COND_TSTNE:
+        inv = true;
+        /* fall through */
+    case TCG_COND_TSTEQ:
+        /* If arg2 is -1, convert to LTU/GEU vs 1. */
+        if (const_arg2 && arg2 == 0xffffffffu) {
+            arg2 = 1;
+            cmp_rexw = 0;
+            goto do_ltu;
+        }
+        break;
+
+    case TCG_COND_LEU:
+        inv = true;
+        /* fall through */
+    case TCG_COND_GTU:
+        /* If arg2 is a register, swap for LTU/GEU. */
+        if (!const_arg2) {
+            TCGReg t = arg1;
+            arg1 = arg2;
+            arg2 = t;
+            goto do_ltu;
+        }
+        break;
+
+    case TCG_COND_GEU:
+        inv = true;
+        /* fall through */
+    case TCG_COND_LTU:
+    do_ltu:
+        /*
+         * Relying on the carry bit, use SBB to produce -1 if LTU, 0 if GEU.
+         * We can then use NEG or INC to produce the desired result.
+         * This is always smaller than the SETCC expansion.
+         */
+        tcg_out_cmp(s, TCG_COND_LTU, arg1, arg2, const_arg2, cmp_rexw);
+
+        /* X - X - C = -C = (C ? -1 : 0) */
+        tgen_arithr(s, ARITH_SBB + (neg ? rexw : 0), dest, dest);
+        if (inv && neg) {
+            /* ~(C ? -1 : 0) = (C ? 0 : -1) */
+            tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NOT, dest);
+        } else if (inv) {
+            /* (C ? -1 : 0) + 1 = (C ? 0 : 1) */
+            tgen_arithi(s, ARITH_ADD, dest, 1, 0);
+        } else if (!neg) {
+            /* -(C ? -1 : 0) = (C ? 1 : 0) */
+            tcg_out_modrm(s, OPC_GRP3_Ev, EXT3_NEG, dest);
+        }
+        return;
+
+    case TCG_COND_GE:
+        inv = true;
+        /* fall through */
+    case TCG_COND_LT:
+        /* If arg2 is 0, extract the sign bit. */
+        if (const_arg2 && arg2 == 0) {
+            tcg_out_mov(s, type, dest, arg1);
+            if (inv) {
+                tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NOT, dest);
+            }
+            tcg_out_shifti(s, (neg ? SHIFT_SAR : SHIFT_SHR) + rexw,
+                           dest, rexw ? 63 : 31);
+            return;
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    /*
+     * If dest does not overlap the inputs, clearing it first is preferred.
+     * The XOR breaks any false dependency for the low-byte write to dest,
+     * and is also one byte smaller than MOVZBL.
+     */
+    cleared = false;
+    if (dest != arg1 && (const_arg2 || dest != arg2)) {
+        tgen_arithr(s, ARITH_XOR, dest, dest);
+        cleared = true;
+    }
+
+    jcc = tcg_out_cmp(s, cond, arg1, arg2, const_arg2, cmp_rexw);
+    tcg_out_modrm(s, OPC_SETCC | jcc, 0, dest);
+
+    if (!cleared) {
+        tcg_out_ext8u(s, dest, dest);
+    }
+    if (neg) {
+        tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NEG, dest);
+    }
+}
+
+static void tgen_setcond(TCGContext *s, TCGType type, TCGCond cond,
+                         TCGReg dest, TCGReg arg1, TCGReg arg2)
+{
+    tcg_out_setcond(s, type, cond, dest, arg1, arg2, false, false);
+}
+
+static void tgen_setcondi(TCGContext *s, TCGType type, TCGCond cond,
+                          TCGReg dest, TCGReg arg1, tcg_target_long arg2)
+{
+    tcg_out_setcond(s, type, cond, dest, arg1, arg2, true, false);
+}
+
+static const TCGOutOpSetcond outop_setcond = {
+    .base.static_constraint = C_O1_I2(q, r, reT),
+    .out_rrr = tgen_setcond,
+    .out_rri = tgen_setcondi,
+};
+
+static void tgen_negsetcond(TCGContext *s, TCGType type, TCGCond cond,
+                            TCGReg dest, TCGReg arg1, TCGReg arg2)
+{
+    tcg_out_setcond(s, type, cond, dest, arg1, arg2, false, true);
+}
+
+static void tgen_negsetcondi(TCGContext *s, TCGType type, TCGCond cond,
+                             TCGReg dest, TCGReg arg1, tcg_target_long arg2)
+{
+    tcg_out_setcond(s, type, cond, dest, arg1, arg2, true, true);
+}
+
+static const TCGOutOpSetcond outop_negsetcond = {
+    .base.static_constraint = C_O1_I2(q, r, reT),
+    .out_rrr = tgen_negsetcond,
+    .out_rri = tgen_negsetcondi,
+};
+
+static void tgen_setcond2(TCGContext *s, TCGCond cond, TCGReg ret,
+                          TCGReg al, TCGReg ah,
+                          TCGArg bl, bool const_bl,
+                          TCGArg bh, bool const_bh)
+{
+    TCGLabel *label_over = gen_new_label();
+
+    if (ret == al || ret == ah
+        || (!const_bl && ret == bl)
+        || (!const_bh && ret == bh)) {
+        /*
+         * When the destination overlaps with one of the argument
+         * registers, don't do anything tricky.
+         */
+        TCGLabel *label_true = gen_new_label();
+
+        tcg_out_brcond2(s, cond, al, ah, bl, const_bl,
+                        bh, const_bh, label_true, true);
+
+        tcg_out_movi(s, TCG_TYPE_I32, ret, 0);
+        tcg_out_jxx(s, JCC_JMP, label_over, 1);
+        tcg_out_label(s, label_true);
+
+        tcg_out_movi(s, TCG_TYPE_I32, ret, 1);
+    } else {
+        /*
+         * When the destination does not overlap one of the arguments,
+         * clear the destination first, jump if cond false, and emit an
+         * increment in the true case.  This results in smaller code.
+         */
+        tcg_out_movi(s, TCG_TYPE_I32, ret, 0);
+
+        tcg_out_brcond2(s, tcg_invert_cond(cond), al, ah, bl, const_bl,
+                        bh, const_bh, label_over, true);
+
+        tgen_arithi(s, ARITH_ADD, ret, 1, 0);
+    }
+    tcg_out_label(s, label_over);
+}
+
+#if TCG_TARGET_REG_BITS != 32
+__attribute__((unused))
+#endif
+static const TCGOutOpSetcond2 outop_setcond2 = {
+    .base.static_constraint = C_O1_I4(r, r, r, ri, ri),
+    .out = tgen_setcond2,
+};
+
+static void tcg_out_cmov(TCGContext *s, int jcc, int rexw,
+                         TCGReg dest, TCGReg v1)
+{
+    tcg_out_modrm(s, OPC_CMOVCC | jcc | rexw, dest, v1);
+}
+
+static void tgen_movcond(TCGContext *s, TCGType type, TCGCond cond,
+                         TCGReg dest, TCGReg c1, TCGArg c2, bool const_c2,
+                         TCGArg vt, bool const_vt,
+                         TCGArg vf, bool const_vf)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    int jcc = tcg_out_cmp(s, cond, c1, c2, const_c2, rexw);
+    tcg_out_cmov(s, jcc, rexw, dest, vt);
+}
+
+static const TCGOutOpMovcond outop_movcond = {
+    .base.static_constraint = C_O1_I4(r, r, reT, r, 0),
+    .out = tgen_movcond,
+};
+
+#ifdef SINAPIS_RAS_X64
+/* These helper addresses never change during a translation cache reset. */
+static const void *const sinapis_exit_helpers[] = {
+    HELPER(vphone_ras_miss), HELPER(vphone_ibc_miss), HELPER(vphone_ibc_miss2),
+    HELPER(vphone_xpage_slow), HELPER(vphone_lookup_fast), HELPER(lookup_tb_ptr),
+};
+static const tcg_insn_unit *sinapis_exit_pool;
+#endif
+
+static void tcg_out_branch(TCGContext *s, int call, const tcg_insn_unit *dest)
+{
+    intptr_t disp = tcg_pcrel_diff(s, dest) - 5;
+
+    if (disp == (int32_t)disp) {
+        tcg_out_opc(s, call ? OPC_CALL_Jz : OPC_JMP_long, 0, 0, 0);
+        tcg_out32(s, disp);
+    } else {
+#ifdef SINAPIS_RAS_X64
+        if (call && sinapis_exit_pool) {
+            for (unsigned i = 0; i < ARRAY_SIZE(sinapis_exit_helpers); i++) {
+                if (dest == sinapis_exit_helpers[i]) {
+                    disp = tcg_pcrel_diff(s, sinapis_exit_pool + i * 8) - 6;
+                    if (disp == (int32_t)disp) {
+                        tcg_out8(s, OPC_GRP5);
+                        tcg_out8(s, (EXT5_CALLN_Ev << 3) | 5);
+                        tcg_out32(s, disp);
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+#endif
+        /* rip-relative addressing into the constant pool.
+           This is 6 + 8 = 14 bytes, as compared to using an
+           immediate load 10 + 6 = 16 bytes, plus we may
+           be able to re-use the pool constant for more calls.  */
+        tcg_out_opc(s, OPC_GRP5, 0, 0, 0);
+        tcg_out8(s, (call ? EXT5_CALLN_Ev : EXT5_JMPN_Ev) << 3 | 5);
+        new_pool_label(s, (uintptr_t)dest, R_386_PC32, s->code_ptr, -4);
+        tcg_out32(s, 0);
+    }
+}
+
+#ifdef SINAPIS_RAS_X64
+bool sinapis_ras_x64;
+static bool sinapis_ras_two_way;
+
+/* Compare the whole key in one load, including the live CF_INVALID bit. */
+static void sinapis_ras_cmp(TCGContext *s, TCGReg tb, int ofs, uint64_t key)
+{
+    if (x64_jit_extra && key == (uint64_t)(int8_t)key) {
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIb | P_REXW, ARITH_CMP, tb, ofs);
+        tcg_out8(s, key);
+    } else if (x64_jit_extra && key == (uint64_t)(int32_t)key) {
+        tcg_out_modrm_offset(s, OPC_ARITH_EvIz | P_REXW, ARITH_CMP, tb, ofs);
+        tcg_out32(s, key);
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_R9, key);
+        tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, TCG_REG_R9, tb, ofs);
+    }
+}
+
+/* The allocator has synchronized globals and assigned (env, pc, src).
+ * Check the return stack using only volatile registers outside those
+ * arguments on both Win64 and SysV. A miss keeps the original helper ABI. */
+static void sinapis_out_ras(TCGContext *s, const tcg_insn_unit *dest)
+{
+    const TCGReg env = tcg_target_call_iarg_regs[0];
+    const TCGReg pc = tcg_target_call_iarg_regs[1];
+    const TCGReg cache = TCG_REG_R10, top = TCG_REG_R11;
+    const TCGReg tb = TCG_REG_RAX;
+    const intptr_t ofs = offsetof(CPUState, tb_jmp_cache) - sizeof(CPUState);
+    const int cursor = offsetof(CPUJumpCache, ras_top);
+    uint64_t flags = ((uint64_t)(tb_cflags(s->gen_tb) & ~CF_INVALID) << 32)
+                     | s->gen_tb->flags;
+    TCGLabel *miss = gen_new_label();
+    TCGLabel *retry = sinapis_ras_two_way ? gen_new_label() : miss;
+    TCGLabel *check = gen_new_label();
+
+    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) % 8);
+    QEMU_BUILD_BUG_ON(offsetof(TranslationBlock, flags) + 4 !=
+                      offsetof(TranslationBlock, cflags));
+    tcg_out_ld(s, TCG_TYPE_PTR, cache, env, ofs);
+    tcg_out_ld(s, TCG_TYPE_I64, top, cache, cursor);
+    tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, pc, cache, top, 0,
+                             offsetof(CPUJumpCache, ras[0].pc));
+    tcg_out_jxx(s, JCC_JNE, retry, true);
+    tcg_out_label(s, check);
+    /* The zero cursor points at a permanently empty sentinel. */
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv | P_REXW, tb, cache, top, 0,
+                             offsetof(CPUJumpCache, ras[0].tb));
+    tcg_out_modrm(s, OPC_TESTL | P_REXW, tb, tb);
+    tcg_out_jxx(s, JCC_JE, miss, true);
+    sinapis_ras_cmp(s, tb, offsetof(TranslationBlock, flags), flags);
+    tcg_out_jxx(s, JCC_JNE, miss, true);
+    sinapis_ras_cmp(s, tb, offsetof(TranslationBlock, cs_base),
+                    s->gen_tb->cs_base);
+    tcg_out_jxx(s, JCC_JNE, miss, true);
+    tcg_out_addi(s, top, -(int)sizeof(VphoneRasEntry));
+    tcg_out_st(s, TCG_TYPE_I64, top, cache, cursor);
+    /* This terminal helper is always followed by goto_ptr. */
+    tcg_out_modrm_offset(s, OPC_GRP5, EXT5_JMPN_Ev, tb,
+                         offsetof(TranslationBlock, tc.ptr));
+    if (sinapis_ras_two_way) {
+        /* Keep the first hit straight-line. A mismatch may skip one live
+         * frame. On failure the helper still sees the original cursor. */
+        tcg_out_label(s, retry);
+        /* SUB leaves the same unsigned condition as CMP. Only the
+         * scratch cursor changes on underflow or an empty second slot. */
+        tgen_arithi(s, (x64_jit_extra ? ARITH_SUB : ARITH_CMP) | P_REXW,
+                    top, sizeof(VphoneRasEntry), 1);
+        tcg_out_jxx(s, JCC_JBE, miss, true);
+        if (!x64_jit_extra) {
+            tcg_out_addi(s, top, -(int)sizeof(VphoneRasEntry));
+        }
+        tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, pc, cache, top, 0,
+                                 offsetof(CPUJumpCache, ras[0].pc));
+        tcg_out_jxx(s, JCC_JE, check, true);
+    }
+    tcg_out_label(s, miss);
+    tcg_out_branch(s, 1, dest);
+}
+#endif
+
+static void tcg_out_call(TCGContext *s, const tcg_insn_unit *dest,
+                         const TCGHelperInfo *info)
+{
+#ifdef SINAPIS_RAS_X64
+    if (sinapis_ras_x64 && dest == (const void *)HELPER(vphone_ras_miss)) {
+        sinapis_out_ras(s, dest);
+        return;
+    }
+#endif
+    tcg_out_branch(s, 1, dest);
+
+#ifndef _WIN32
+    if (TCG_TARGET_REG_BITS == 32 && info->out_kind == TCG_CALL_RET_BY_REF) {
+        /*
+         * The sysv i386 abi for struct return places a reference as the
+         * first argument of the stack, and pops that argument with the
+         * return statement.  Since we want to retain the aligned stack
+         * pointer for the callee, we do not want to actually push that
+         * argument before the call but rely on the normal store to the
+         * stack slot.  But we do need to compensate for the pop in order
+         * to reset our correct stack pointer value.
+         * Pushing a garbage value back onto the stack is quickest.
+         */
+        tcg_out_push(s, TCG_REG_EAX);
+    }
+#endif
+}
+
+static void tcg_out_jmp(TCGContext *s, const tcg_insn_unit *dest)
+{
+    intptr_t disp = tcg_pcrel_diff(s, dest) - 2;
+
+    if (x64_jit_extra && disp == (int8_t)disp) {
+        tcg_out8(s, OPC_JMP_short);
+        tcg_out8(s, disp);
+    } else {
+        tcg_out_branch(s, 0, dest);
+    }
+}
+
+static void tcg_out_nopn(TCGContext *s, int n)
+{
+    int i;
+    /* Emit 1 or 2 operand size prefixes for the standard one byte nop,
+     * "xchg %eax,%eax", forming "xchg %ax,%ax". All cores accept the
+     * duplicate prefix, and all of the interesting recent cores can
+     * decode and discard the duplicates in a single cycle.
+     */
+    tcg_debug_assert(n >= 1);
+    for (i = 1; i < n; ++i) {
+        tcg_out8(s, 0x66);
+    }
+    tcg_out8(s, 0x90);
+}
+
+typedef struct {
+    TCGReg base;
+    int index;
+    int ofs;
+    int seg;
+    TCGAtomAlign aa;
+} HostAddress;
+
+bool tcg_target_has_memory_bswap(MemOp memop)
+{
+    TCGAtomAlign aa;
+
+    if (!have_movbe) {
+        return false;
+    }
+    if ((memop & MO_SIZE) < MO_128) {
+        return true;
+    }
+
+    /*
+     * Reject 16-byte memop with 16-byte atomicity, i.e. VMOVDQA,
+     * but do allow a pair of 64-bit operations, i.e. MOVBEQ.
+     */
+    aa = atom_and_align_for_opc(tcg_ctx, memop, MO_ATOM_IFALIGN, true);
+    return aa.atom < MO_128;
+}
+
+/*
+ * Because i686 has no register parameters and because x86_64 has xchg
+ * to handle addr/data register overlap, we have placed all input arguments
+ * before we need might need a scratch reg.
+ *
+ * Even then, a scratch is only needed for l->raddr.  Rather than expose
+ * a general-purpose scratch when we don't actually know it's available,
+ * use the ra_gen hook to load into RAX if needed.
+ */
+#if TCG_TARGET_REG_BITS == 64
+static TCGReg ldst_ra_gen(TCGContext *s, const TCGLabelQemuLdst *l, int arg)
+{
+    if (arg < 0) {
+        arg = TCG_REG_RAX;
+    }
+    tcg_out_movi(s, TCG_TYPE_PTR, arg, (uintptr_t)l->raddr);
+    return arg;
+}
+static const TCGLdstHelperParam ldst_helper_param = {
+    .ra_gen = ldst_ra_gen
+};
+#else
+static const TCGLdstHelperParam ldst_helper_param = { };
+#endif
+
+static void tcg_out_vec_to_pair(TCGContext *s, TCGType type,
+                                TCGReg l, TCGReg h, TCGReg v)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    /* vpmov{d,q} %v, %l */
+    tcg_out_vex_modrm(s, OPC_MOVD_EyVy + rexw, v, 0, l);
+    /* vpextr{d,q} $1, %v, %h */
+    tcg_out_vex_modrm(s, OPC_PEXTRD + rexw, v, 0, h);
+    tcg_out8(s, 1);
+}
+
+static void tcg_out_pair_to_vec(TCGContext *s, TCGType type,
+                                TCGReg v, TCGReg l, TCGReg h)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    /* vmov{d,q} %l, %v */
+    tcg_out_vex_modrm(s, OPC_MOVD_VyEy + rexw, v, 0, l);
+    /* vpinsr{d,q} $1, %h, %v, %v */
+    tcg_out_vex_modrm(s, OPC_PINSRD + rexw, v, v, h);
+    tcg_out8(s, 1);
+}
+
+static void tcg_out_qemu_ldst_resolve(TCGContext *s, TCGLabelQemuLdst *l);
+
+#if TCG_TARGET_REG_BITS == 64 && UINTPTR_MAX == UINT64_MAX && \
+    defined(CONFIG_SOFTMMU)
+#define TCG_SHARED_LDST_POOL 1
+/* One immutable RX table after the prologue, outside the resettable TBs. */
+static const tcg_insn_unit *ldst_pool;
+#endif
+
+static void tcg_out_ldst_call(TCGContext *s, MemOp opc, bool store)
+{
+    unsigned size = opc & MO_SIZE;
+    const tcg_insn_unit *dest = store ? qemu_st_helpers[size]
+                                      : qemu_ld_helpers[size];
+
+#ifdef TCG_SHARED_LDST_POOL
+    /* Keep direct calls when the text segment is within rel32 reach. */
+    intptr_t rel = tcg_pcrel_diff(s, dest) - 5;
+    if (rel != (int32_t)rel && size <= MO_128) {
+        unsigned index = 2 * size + store;
+        intptr_t disp = tcg_pcrel_diff(s, ldst_pool + index * 8) - 6;
+
+        if (disp == (int32_t)disp) {
+            /* call *disp32(%rip), using the RX address even under split W^X. */
+            tcg_out_opc(s, OPC_GRP5, 0, 0, 0);
+            tcg_out8(s, (EXT5_CALLN_Ev << 3) | 5);
+            tcg_out32(s, disp);
+            return;
+        }
+    }
+#endif
+    tcg_out_branch(s, 1, dest);
+}
+
+#ifdef TCG_SHARED_LDST_POOL
+/* See a64_ldst_window. No private bits may reach an MMU helper. */
+#define X86_LDST_REVERSE (1u << 28)
+#define X86_LDST_REUSE   (1u << 29)
+#define X86_LDST_MORE    (1u << 30)
+#define X86_LDST_FP_PAIR (1u << 31)
+#if !defined(CONFIG_PLUGIN) && !defined(SINAPIS_SHADOW_INLINE)
+/* Private to the slow-path label after removing window metadata. */
+#define X86_LDST_LINEAR  (1u << 27)
+#endif
+QEMU_BUILD_BUG_ON(((MO_SIZE | MO_SIGN | MO_BSWAP | MO_AMASK |
+                    MO_ATOM_MASK) << 5) > UINT16_MAX);
+
+/*
+ * An ASIMD pair is two device transactions even with LSE2. A single wide
+ * helper could change device alignment, watchpoint and second-fault FAR.
+ * Keep the second operand and address across the first call in the unused
+ * tail of the outgoing call area (also beyond Win64 shadow space).
+ */
+static void tcg_out_fp_pair_slow(TCGContext *s, const TCGLabelQemuLdst *l)
+{
+    enum { DATA = TCG_STATIC_CALL_ARGS_SIZE - 16, ADDR = DATA + 8 };
+    TCGLabelQemuLdst elem = *l;
+    MemOp pair = get_memop(l->oi);
+    MemOp size = (pair & MO_SIZE) - 1;
+    MemOp atom = pair & MO_ATOM_MASK;
+    MemOp mop = size | (atom == MO_ATOM_WITHIN16_PAIR ? MO_ATOM_WITHIN16 :
+                         atom == MO_ATOM_NONE ? MO_ATOM_NONE : MO_ATOM_IFALIGN);
+
+    QEMU_BUILD_BUG_ON(DATA < TCG_TARGET_CALL_STACK_OFFSET + 8);
+    tcg_debug_assert(size == MO_32 || size == MO_64);
+    elem.oi = make_memop_idx(mop, get_mmuidx(l->oi));
+    elem.type = TCG_TYPE_I64;
+    elem.datahi_reg = -1;
+    tcg_out_st(s, TCG_TYPE_I64, l->addr_reg, TCG_REG_RSP, ADDR);
+    if (l->is_ld) {
+        tcg_out_ld_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, false);
+        tcg_out_st(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_REG_RSP, DATA);
+    } else {
+        tcg_out_st(s, TCG_TYPE_I64,
+                   size == MO_32 ? l->datalo_reg : l->datahi_reg,
+                   TCG_REG_RSP, DATA);
+        tcg_out_st_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, true);
+    }
+
+    /* Both helper return addresses identify the original guest insn. */
+    elem.addr_reg = TCG_REG_R10;
+    tcg_out_ld(s, TCG_TYPE_I64, elem.addr_reg, TCG_REG_RSP, ADDR);
+    tcg_out_addi(s, elem.addr_reg, 1 << size);
+    if (l->is_ld) {
+        tcg_out_ld_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, false);
+        if (size == MO_32) {
+            tcg_out_shifti(s, SHIFT_SHL | P_REXW, TCG_REG_RAX, 32);
+            tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_R10, TCG_REG_RSP, DATA);
+            tgen_arithr(s, ARITH_OR | P_REXW, TCG_REG_RAX, TCG_REG_R10);
+            tcg_out_mov(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_RAX);
+        } else {
+            tcg_out_mov(s, TCG_TYPE_I64, l->datahi_reg, TCG_REG_RAX);
+            tcg_out_ld(s, TCG_TYPE_I64, l->datalo_reg, TCG_REG_RSP, DATA);
+        }
+    } else {
+        elem.datalo_reg = TCG_REG_R11;
+        tcg_out_ld(s, TCG_TYPE_I64, elem.datalo_reg, TCG_REG_RSP, DATA);
+        if (size == MO_32) {
+            tcg_out_shifti(s, SHIFT_SHR | P_REXW, elem.datalo_reg, 32);
+        }
+        tcg_out_st_helper_args(s, &elem, &ldst_helper_param);
+        tcg_out_ldst_call(s, mop, true);
+    }
+}
+#endif
+
+/*
+ * Generate code for the slow path for a load at the end of block
+ */
+static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+{
+#ifdef TCG_SHARED_LDST_POOL
+    bool more = l->oi & X86_LDST_MORE;
+    l->oi &= ~X86_LDST_MORE;
+#endif
+    tcg_out_qemu_ldst_resolve(s, l);
+#ifdef TCG_SHARED_LDST_POOL
+    if (l->oi & X86_LDST_FP_PAIR) {
+        tcg_out_fp_pair_slow(s, l);
+    } else
+#endif
+    {
+        tcg_out_ld_helper_args(s, l, &ldst_helper_param);
+        tcg_out_ldst_call(s, get_memop(l->oi), false);
+        tcg_out_ld_helper_ret(s, l, false, &ldst_helper_param);
+    }
+
+#ifdef TCG_SHARED_LDST_POOL
+    if (more) {
+        /* No addend survives a helper. Zero is always a safe miss. */
+        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_L0, 0);
+    }
+#endif
+    tcg_out_jmp(s, l->raddr);
+    return true;
+}
+
+/*
+ * Generate code for the slow path for a store at the end of block
+ */
+static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+{
+#ifdef TCG_SHARED_LDST_POOL
+    bool more = l->oi & X86_LDST_MORE;
+    l->oi &= ~X86_LDST_MORE;
+#endif
+    tcg_out_qemu_ldst_resolve(s, l);
+#ifdef TCG_SHARED_LDST_POOL
+    if (l->oi & X86_LDST_FP_PAIR) {
+        tcg_out_fp_pair_slow(s, l);
+    } else
+#endif
+    {
+        tcg_out_st_helper_args(s, l, &ldst_helper_param);
+        tcg_out_ldst_call(s, get_memop(l->oi), true);
+    }
+
+#ifdef TCG_SHARED_LDST_POOL
+    if (more) {
+        /* A helper can resize the table. Never probe the old entry. */
+        static const CPUTLBEntry miss = { .addr_write = UINTPTR_MAX };
+        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_L0, (uintptr_t)&miss);
+    }
+#endif
+    tcg_out_jmp(s, l->raddr);
+    return true;
+}
+
+#ifndef setup_guest_base_seg
+# define setup_guest_base_seg()  0
+#endif
+
+#define MIN_TLB_MASK_TABLE_OFS  INT_MIN
+
+/* At most 2^(32 - page_bits) entries. A 32-bit shift retains every
+ * possible index bit, including for high canonical addresses. Only the
+ * index is narrow. Keep the table pointer and the access tag full width. */
+static void tcg_out_tlb_index(TCGContext *s, TCGReg entry, TCGReg addr, int ofs)
+{
+    int rexw = TCG_TYPE_PTR == TCG_TYPE_I64 ? P_REXW : 0;
+    int shift = TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS;
+
+    QEMU_BUILD_BUG_ON(CPU_TLB_INDEX_ADDR_BITS > 32);
+    /* The mask discards the rotated bits. RORX saves a MOV at a cost
+     * of one extra byte only when both registers are low. */
+    if (x64_jit_extra && have_bmi2 && entry != addr && shift > 1) {
+        tcg_out_vex_modrm(s, OPC_RORX, entry, 0, addr);
+        tcg_out8(s, shift);
+    } else {
+        tcg_out_mov(s, TCG_TYPE_I32, entry, addr);
+        tcg_out_shifti(s, SHIFT_SHR, entry, shift);
+    }
+    tcg_out_modrm_offset(s, OPC_AND_GvEv, entry, TCG_AREG0,
+                         ofs + offsetof(CPUTLBDescFast, mask));
+    tcg_out_modrm_offset(s, OPC_ADD_GvEv | rexw, entry, TCG_AREG0,
+                         ofs + offsetof(CPUTLBDescFast, table));
+}
+
+/* The following CMP overwrites flags. For pages up to 64 KiB only
+ * the low word changes, preserving all high virtual address bits. */
+static void tcg_out_tlb_mask(TCGContext *s, int rexw, TCGReg tag, int mask)
+{
+    if (x64_jit_extra && rexw && mask < INT8_MIN && mask >= -65536) {
+        tcg_out_modrm(s, OPC_ARITH_EvIz | P_DATA16, ARITH_AND, tag);
+        tcg_out16(s, mask);
+    } else {
+        tgen_arithi(s, ARITH_AND | rexw, tag, mask, 0);
+    }
+}
+
+#if TCG_TARGET_REG_BITS == 64 && UINTPTR_MAX == UINT64_MAX && \
+    defined(CONFIG_SOFTMMU) && defined(CONFIG_ATOMIC64) && !defined(CONFIG_PLUGIN)
+#define TCG_TARGET_HAS_inline_atomic 1
+
+/* The helper arguments are still intact on both miss branches. On a hit,
+ * R11 is free after the tag checks. Use it to preserve the allocator's
+ * live RBX across the implicit RCX:RBX input to CMPXCHG16B. */
+static void tcg_out_atomic_pair(TCGContext *s, TCGReg addr, TCGReg entry,
+                                TCGReg tag, TCGLabel *slow)
+{
+    tgen_arithr(s, ARITH_ADD | P_REXW, entry, addr);
+    /* CMPXCHG16B requires a 16-byte aligned host operand too. */
+    tcg_out_modrm(s, OPC_GRP3_Eb | P_REXB_RM, EXT3_TESTi, entry);
+    tcg_out8(s, 15);
+    tcg_out_jxx(s, JCC_JNE, slow, true);
+    tcg_out_mov(s, TCG_TYPE_I64, tag, TCG_REG_RBX);
+#ifdef _WIN64
+    /* Win64 passes copies of the two pairs by reference, returning XMM0. */
+    tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_REG_R8, 0);
+    tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_RDX, TCG_REG_R8, 8);
+    tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_RBX, TCG_REG_R9, 0);
+    tcg_out_ld(s, TCG_TYPE_I64, TCG_REG_RCX, TCG_REG_R9, 8);
+#else
+    /* SysV passes the comparison in RCX:RDX and replacement in R9:R8. */
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RAX, TCG_REG_RDX);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RDX, TCG_REG_RCX);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RBX, TCG_REG_R8);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RCX, TCG_REG_R9);
+#endif
+    tcg_out8(s, 0xf0); /* LOCK */
+    tcg_out_modrm_offset(s, OPC_CMPXCHG16B, 1, entry, 0);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RBX, tag);
+#ifdef _WIN64
+    tcg_out_pair_to_vec(s, TCG_TYPE_I64, TCG_REG_XMM0, TCG_REG_RAX, TCG_REG_RDX);
+#endif
+}
+
+/*
+ * The allocator has prepared the original helper call. R10, R11 and RAX
+ * are scratch on both x64 ABIs; leave all arguments (including Win64's
+ * stacked MemOpIdx for CAS) intact until both TLB checks have succeeded.
+ * Return a label beyond the call, keeping GETPC inside this guest insn.
+ */
+static TCGLabel *tcg_out_inline_atomic(TCGContext *s, TCGOp *op, bool discard)
+{
+    const TCGReg addr = tcg_target_call_iarg_regs[1];
+    const TCGReg val = tcg_target_call_iarg_regs[2];
+    const TCGReg entry = TCG_REG_R10;
+    const TCGReg tag = TCG_REG_R11;
+    void *func = tcg_call_func(op);
+    TCGLabel *slow, *done, *retry = NULL;
+    TCGTemp *oi;
+    TCGType type;
+    MemOp mop;
+    unsigned align;
+    int opc = 0, ofs, mask, logic = -1, select_cc = 0;
+    TCGReg src, result = TCG_REG_RAX;
+    bool pair = false;
+
+    if (s->addr_type != TCG_TYPE_I64 ||
+        (s->gen_tb->cflags & (CF_PARALLEL | CF_MEMI_ONLY)) != CF_PARALLEL) {
+        return NULL;
+    }
+#if HAVE_CMPXCHG128 && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16)
+    pair = func == HELPER(atomic_cmpxchgo_le) &&
+           TCGOP_CALLO(op) == 2 && TCGOP_CALLI(op) == 7;
+#ifdef _WIN64
+    pair = pair && have_avx1;
+#endif
+#endif
+    if (!pair && (TCGOP_CALLO(op) != 1 ||
+                  (TCGOP_CALLI(op) != 4 && TCGOP_CALLI(op) != 5))) {
+        return NULL;
+    }
+#define IS_ATOMIC(name) (func == HELPER(atomic_##name##b) || \
+                         func == HELPER(atomic_##name##w_le) || \
+                         func == HELPER(atomic_##name##l_le) || \
+                         func == HELPER(atomic_##name##q_le))
+    if (IS_ATOMIC(cmpxchg)) {
+        opc = OPC_CMPXCHG_EvGv;
+    } else if (IS_ATOMIC(fetch_add)) {
+        opc = OPC_XADD_EvGv;
+    } else if (IS_ATOMIC(xchg)) {
+        opc = OPC_XCHG_EvGv;
+    } else if (IS_ATOMIC(fetch_and)) {
+        logic = ARITH_AND;
+    } else if (IS_ATOMIC(fetch_or)) {
+        logic = ARITH_OR;
+    } else if (IS_ATOMIC(fetch_xor)) {
+        logic = ARITH_XOR;
+    } else if (IS_ATOMIC(fetch_smin)) {
+        select_cc = JCC_JG;
+    } else if (IS_ATOMIC(fetch_smax)) {
+        select_cc = JCC_JL;
+    } else if (IS_ATOMIC(fetch_umin)) {
+        select_cc = JCC_JA;
+    } else if (IS_ATOMIC(fetch_umax)) {
+        select_cc = JCC_JB;
+    } else if (!pair) {
+        return NULL;
+    }
+#undef IS_ATOMIC
+
+    /* MemOpIdx follows the last word of the replacement value. */
+    oi = arg_temp(op->args[TCGOP_CALLO(op) + TCGOP_CALLI(op) - 1]);
+    if (oi->kind != TEMP_CONST) {
+        return NULL;
+    }
+    type = arg_temp(op->args[0])->type;
+    mop = get_memop(oi->val);
+    MemOp size = mop & MO_SIZE;
+    if ((mop & (MO_BSWAP | MO_SIGN)) ||
+        (pair ? size != MO_128 :
+         type == TCG_TYPE_I64 ? size != MO_64 : size > MO_32)) {
+        return NULL;
+    }
+    ofs = tlb_mask_table_ofs(s, get_mmuidx(oi->val));
+    slow = gen_new_label();
+    done = gen_new_label();
+
+    tcg_out_tlb_index(s, entry, addr, ofs);
+
+    /*
+     * Require natural and guest alignment (therefore no page crossing).
+     * Compare both tags to the bare page: all permission failures,
+     * notdirty, watchpoints, MMIO and other TLB flags take the helper.
+     */
+    align = MAX(memop_alignment_bits(mop), mop & MO_SIZE);
+    mask = TARGET_PAGE_MASK | ((1u << align) - 1);
+    tcg_out_mov(s, TCG_TYPE_I64, tag, addr);
+    tcg_out_tlb_mask(s, P_REXW, tag, mask);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, tag, entry,
+                         offsetof(CPUTLBEntry, addr_write));
+    tcg_out_jxx(s, JCC_JNE, slow, true);
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, tag, entry,
+                         offsetof(CPUTLBEntry, addr_read));
+    tcg_out_jxx(s, JCC_JNE, slow, true);
+
+    tcg_out_ld(s, TCG_TYPE_PTR, entry, entry, offsetof(CPUTLBEntry, addend));
+    if (pair) {
+        tcg_out_atomic_pair(s, addr, entry, tag, slow);
+        tcg_out_jxx(s, JCC_JMP, done, true);
+        tcg_out_label(s, slow);
+        return done;
+    }
+    if (x64_jit_extra && (opc == OPC_XADD_EvGv || opc == OPC_XCHG_EvGv) &&
+        (discard || size < MO_32)) {
+        /* The argument register is call-clobbered. For a narrow result
+         * MOVZX can do the transfer to EAX after the memory operation. */
+        src = result = val;
+        if (discard && opc == OPC_XADD_EvGv) {
+            opc = OPC_ARITH_EvGv | (ARITH_ADD << 3);
+        }
+    } else if (opc) {
+        tcg_out_mov(s, type, TCG_REG_RAX, val);
+        src = opc == OPC_CMPXCHG_EvGv ? tcg_target_call_iarg_regs[3] : TCG_REG_RAX;
+    } else if (discard && logic >= 0) {
+        /* STCLR/STSET/STEOR: no live or pending synced copy of the old value. */
+        opc = OPC_ARITH_EvGv | (logic << 3);
+        src = val;
+    } else {
+        /* A failed CMPXCHG supplies the next expected value in the accumulator.
+         * Only the low operand bits of the new value are written back. */
+        int load = size == MO_8 ? OPC_MOVZBL : size == MO_16 ? OPC_MOVZWL :
+                   OPC_MOVL_GvEv | (size == MO_64 ? P_REXW : 0);
+        tcg_out_modrm_sib_offset(s, load, TCG_REG_RAX, addr, entry, 0, 0);
+        retry = gen_new_label();
+        tcg_out_label(s, retry);
+        tcg_out_mov(s, type, tag, TCG_REG_RAX);
+        int rexw = size == MO_64 ? P_REXW : 0;
+        if (select_cc) {
+            /* Compare at guest width: upper input bits are unspecified.
+             * Even an unchanged min/max must complete a locked RMW. */
+            int cmp = size == MO_8 ? (OPC_CMP_GvEv - 1) | P_REXB_RM :
+                      OPC_CMP_GvEv | (size == MO_16 ? P_DATA16 : rexw);
+            tcg_out_modrm(s, cmp, TCG_REG_RAX, val);
+            tcg_out_cmov(s, select_cc, rexw, tag, val);
+        } else {
+            tgen_arithr(s, logic | rexw, tag, val);
+        }
+        opc = OPC_CMPXCHG_EvGv;
+        src = tag;
+    }
+    if (opc != OPC_XCHG_EvGv) {
+        tcg_out8(s, 0xf0); /* LOCK; memory XCHG is already locked. */
+    }
+    /* These instructions encode their byte form one opcode lower.
+     * Force low-byte registers on both SysV and Win64 (CAS uses R9B). */
+    if (size == MO_8) {
+        opc = (opc - 1) | P_REXB_R;
+    } else if (size == MO_16) {
+        opc |= P_DATA16;
+    } else if (size == MO_64) {
+        opc |= P_REXW;
+    }
+    tcg_out_modrm_sib_offset(s, opc, src, addr, entry, 0, 0);
+    if (retry) {
+        tcg_out_jxx(s, JCC_JNE, retry, true);
+    }
+    /* Match the signed helper's uint32_t ABI even after a failed CAS
+     * replaced just AL/AX. Other retry loops start with a zero extension. */
+    if (!x64_jit_extra || !discard) {
+        bool signed_minmax = select_cc == JCC_JG || select_cc == JCC_JL;
+        if (signed_minmax && size == MO_8) {
+            tcg_out_ext8s(s, TCG_TYPE_I32, TCG_REG_RAX, TCG_REG_RAX);
+        } else if (signed_minmax && size == MO_16) {
+            tcg_out_ext16s(s, TCG_TYPE_I32, TCG_REG_RAX, TCG_REG_RAX);
+        } else if (!retry && logic < 0 && size == MO_8) {
+            tcg_out_ext8u(s, TCG_REG_RAX, result);
+        } else if (!retry && logic < 0 && size == MO_16) {
+            tcg_out_ext16u(s, TCG_REG_RAX, result);
+        }
+    }
+    tcg_out_jxx(s, JCC_JMP, done, true);
+    tcg_out_label(s, slow);
+    return done;
+}
+#endif
+
+static void tcg_out_ldst_miss(TCGContext *s, TCGLabelQemuLdst *l,
+                              unsigned slot, int jcc)
+{
+    tcg_out_opc(s, OPC_JCC_long + jcc, 0, 0, 0);
+    l->label_ptr[slot] = s->code_ptr;
+    s->code_ptr += 4;
+}
+
+#if defined(SINAPIS_SHADOW_INLINE) && !defined(CONFIG_PLUGIN)
+#include "qemu/sinapis-shadow-tcg.h"
+#include "sinapis-fault.c.inc"
+
+static void sinapis_out_page_index(TCGContext *s, TCGReg addr)
+{
+    tcg_out_mov(s, TCG_TYPE_I32, TCG_REG_L0, addr);
+    tcg_out_shifti(s, SHIFT_SHR, TCG_REG_L0, 14);
+    tgen_arithi(s, ARITH_AND, TCG_REG_L0, 511, 0);
+}
+
+static void sinapis_out_page_addend(TCGContext *s, int ofs)
+{
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv | P_REXW, TCG_REG_L0,
+                             TCG_AREG0, TCG_REG_L0, 3,
+                             ofs + offsetof(CPUTLBDescFast, shadow_page_addend));
+}
+
+/* Choose once per translation thread. A shared TB does not contain a CPU,
+ * a RAM address or a window base. The descriptor belongs to the running CPU. */
+static bool sinapis_out_shadow_access(TCGContext *s, TCGLabelQemuLdst *l,
+                                      unsigned align, unsigned width)
+{
+    TCGReg addr = l->addr_reg;
+    int ofs = tlb_mask_table_ofs(s, get_mmuidx(l->oi));
+    bool is_ld = l->is_ld;
+    enum { SH_OFF = 1, SH_READ, SH_RW, SH_COUNT = 4 };
+    static __thread unsigned mode;
+    static __thread bool indexed, automatic, fault;
+    if (!mode) {
+        const char *v = g_getenv("SINAPIS_TCG_SHADOW");
+        const char *layout = g_getenv("SINAPIS_TCG_SHADOW_LAYOUT");
+        /* An automatic layout may reprobe the section after a VM pause.
+         * Cached TBs must handle either outcome without recompilation. */
+        indexed = !g_strcmp0(layout, "indexed") ||
+                  sinapis_shadow_auto_layout(layout);
+        automatic = !g_strcmp0(g_getenv("SINAPIS_TCG_SHADOW_BASE"), "auto");
+        fault = sinapis_shadow_fault_layout(layout);
+        mode = !g_strcmp0(v, "fastverify") ? SH_READ | SH_COUNT :
+               !g_strcmp0(v, "fastread") ? SH_READ :
+               !g_strcmp0(v, "fastrwverify") ? SH_RW | SH_COUNT :
+               !g_strcmp0(v, "fastrw") ? SH_RW : SH_OFF;
+    }
+    if (mode == SH_OFF || (!is_ld && (mode & ~SH_COUNT) != SH_RW) ||
+        (automatic && !(s->gen_tb->cflags & CF_SINAPIS_WINDOW)) ||
+        s->addr_type != TCG_TYPE_I64 || TARGET_PAGE_BITS != 14 ||
+        (s->gen_tb->cflags & (CF_SINGLE_STEP | CF_MEMI_ONLY | CF_USE_ICOUNT))) {
+        return false;
+    }
+
+    if (fault && is_ld) {
+        /* Fault recovery is scalar and read-only. Stores below still
+         * require a matching, independently revocable write tag. */
+        return width <= 8 &&
+               sinapis_out_fault_load(s, l, ofs, align, width, mode & SH_COUNT);
+    }
+    if (mode & SH_COUNT) {
+        int checks = is_ld ? offsetof(CPUTLBDescFast, shadow_checks) :
+                     offsetof(CPUTLBDescFast, shadow_st_checks);
+        tcg_out_modrm_offset(s, OPC_GRP5 | P_REXW, EXT5_INC_Ev, TCG_AREG0,
+                             ofs + checks);
+    }
+    /* The low nine page bits bound the index even speculatively. Compare
+     * the complete VA page and alignment in one operation. A store can
+     * only match a tag published under the TLB dirty lock. */
+    int tags = is_ld ? offsetof(CPUTLBDescFast, shadow_read_tag)
+                     : offsetof(CPUTLBDescFast, shadow_write_tag);
+    sinapis_out_page_index(s, addr);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_L1, addr);
+    tgen_arithi(s, ARITH_AND | P_REXW, TCG_REG_L1,
+                -16384 | ((int)width - 1), 0);
+    tcg_out_modrm_sib_offset(s, OPC_CMP_GvEv | P_REXW, TCG_REG_L1,
+                             TCG_AREG0, TCG_REG_L0, 3, ofs + tags);
+    /* Hit falls through. Place the direct TLB probe beside the helper
+     * at TB finalization, with the original operands still live. */
+    tcg_out_ldst_miss(s, l, 0, JCC_JNE);
+    if (mode & SH_COUNT) {
+        int hits = is_ld ? offsetof(CPUTLBDescFast, shadow_hits)
+                         : offsetof(CPUTLBDescFast, shadow_st_hits);
+        tcg_out_modrm_offset(s, OPC_GRP5 | P_REXW, EXT5_INC_Ev, TCG_AREG0,
+                             ofs + hits);
+    }
+    if (indexed) {
+        sinapis_out_page_addend(s, ofs);
+    } else {
+        tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_L0, TCG_AREG0,
+                   ofs + offsetof(CPUTLBDescFast, shadow_addend));
+    }
+    l->shadow_resume = tcg_splitwx_to_rx(s->code_ptr);
+    l->shadow_align = align;
+    return true;
+}
+#endif
+
+/* Both the normal fast path and a direct-map miss use the same alignment,
+ * page-crossing and permission checks. Leave the entry in L0 on a hit. */
+static void tcg_out_tlb_cmp(TCGContext *s, TCGLabelQemuLdst *l, unsigned align,
+                            bool shadow_miss, bool bare_page)
+{
+    MemOpIdx oi = l->oi;
+    TCGReg addr = l->addr_reg;
+    bool is_ld = l->is_ld;
+    MemOp s_bits = get_memop(oi) & MO_SIZE;
+    unsigned a_mask = (1u << align) - 1;
+    int cmp_ofs = is_ld ? offsetof(CPUTLBEntry, addr_read)
+                        : offsetof(CPUTLBEntry, addr_write);
+    TCGType ttype = TCG_TYPE_I32;
+    int trexw = 0;
+    unsigned mem_index = get_mmuidx(oi);
+    unsigned s_mask = bare_page ? 0 : (1 << s_bits) - 1;
+    int fast_ofs = tlb_mask_table_ofs(s, mem_index);
+
+    if (TCG_TARGET_REG_BITS == 64) {
+        ttype = s->addr_type;
+        trexw = (ttype == TCG_TYPE_I32 ? 0 : P_REXW);
+    }
+
+    tcg_out_tlb_index(s, TCG_REG_L0, addr, fast_ofs);
+
+    /* A shadow miss leaves the naturally aligned tag in L1. A weaker
+     * alignment still needs the last-byte check for page crossing. */
+    if (!shadow_miss || a_mask != s_mask) {
+        if (a_mask >= s_mask) {
+            tcg_out_mov(s, ttype, TCG_REG_L1, addr);
+        } else {
+            tcg_out_modrm_offset(s, OPC_LEA + trexw, TCG_REG_L1,
+                                 addr, s_mask - a_mask);
+        }
+        tcg_out_tlb_mask(s, trexw, TCG_REG_L1,
+                         (int)(TARGET_PAGE_MASK | a_mask));
+    }
+
+    /* cmp 0(TCG_REG_L0), TCG_REG_L1 */
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv + trexw,
+                            TCG_REG_L1, TCG_REG_L0, cmp_ofs);
+}
+
+static void tcg_out_tlb_addend(TCGContext *s)
+{
+    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_L0, TCG_REG_L0,
+               offsetof(CPUTLBEntry, addend));
+}
+
+static void tcg_out_qemu_ldst_resolve(TCGContext *s, TCGLabelQemuLdst *l)
+{
+    tcg_insn_unit **label_ptr = &l->label_ptr[0];
+
+    /* resolve label address */
+    tcg_patch32(label_ptr[0], s->code_ptr - label_ptr[0] - 4);
+    if (label_ptr[1]) {
+        tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+    }
+#ifdef X86_LDST_LINEAR
+    if (l->oi & X86_LDST_LINEAR) {
+        TCGLabel *helper = gen_new_label();
+        unsigned align = extract32(l->oi, 16, 3);
+
+        l->oi &= UINT16_MAX | X86_LDST_FP_PAIR;
+        tcg_out_tlb_cmp(s, l, align, false, false);
+        tcg_out_jxx(s, JCC_JNE, helper, true);
+        tcg_out_tlb_addend(s);
+        /* The final rel32 ends immediately before the shared RAM access. */
+        tcg_out_jmp(s, tcg_splitwx_to_rx(label_ptr[0] + 4));
+        tcg_out_label(s, helper);
+    }
+#endif
+#if defined(SINAPIS_SHADOW_INLINE) && !defined(CONFIG_PLUGIN)
+    if (l->shadow_resume) {
+        TCGLabel *helper = gen_new_label();
+        if (l->fault_site) {
+            sinapis_out_fault_recheck(s, l, helper);
+        }
+        tcg_out_tlb_cmp(s, l, l->shadow_align, !l->fault_site, false);
+        tcg_out_jxx(s, JCC_JNE, helper, true);
+        tcg_out_tlb_addend(s);
+        /* Rejoin before the single original memory operation. The helper
+         * still uses l->raddr after it for faults and completed accesses. */
+        tcg_out_jmp(s, l->shadow_resume);
+        tcg_out_label(s, helper);
+        if (l->fault_site) {
+            /* A hole can still hit the normal TLB. Run the original
+             * helper to revalidate and seed it even on a TLB hit. */
+            sinapis_fault_publish(l, tcg_splitwx_to_rx(s->code_ptr));
+        }
+    }
+#endif
+}
+
+#ifdef X86_LDST_LINEAR
+static bool tcg_out_linear_physmap(TCGContext *s, TCGLabelQemuLdst *l,
+                                   unsigned align, unsigned size_bits)
+{
+    /* tcg.c is target-independent. Only vresearch101 enables linear in
+     * tlb_init. E10_1, E10_1_PAN and their GXF forms have core indices
+     * 2, 4, 18 and 20 (target/arm/cpu.h). Never instrument E10_0. */
+    const uint32_t kernel = BIT(2) | BIT(4) | BIT(18) | BIT(20);
+    unsigned idx = get_mmuidx(l->oi);
+    static __thread int enabled = -1;
+    int ofs, limit;
+
+    QEMU_BUILD_BUG_ON(offsetof(CPUTLBDescFast, linear.w_limit) % 8);
+    if (!(kernel & BIT(idx)) || size_bits > MO_128 ||
+        s->addr_type != TCG_TYPE_I64 || TARGET_PAGE_BITS != 14 ||
+        (s->gen_tb->cflags & (CF_SINGLE_STEP | CF_NOIRQ | CF_MEMI_ONLY |
+                              CF_USE_ICOUNT)) ||
+        !current_cpu || !cpu_tlb_fast(current_cpu, idx)->linear_enabled) {
+        return false;
+    }
+    if (unlikely(enabled < 0)) {
+        enabled = g_strcmp0(g_getenv("FASTQVM_LINEAR_PHYSMAP_JIT"), "0") != 0;
+    }
+    if (!enabled) {
+        return false;
+    }
+
+    /* Both endpoints are page aligned. A naturally aligned access whose
+     * first byte is in range fits in that page, even at the top of VA.
+     * Preserve stronger MemOp alignment and retry weaker ones in SoftMMU. */
+    unsigned check = MAX(align, size_bits);
+
+    if (check) {
+        int jcc = tcg_out_cmp(s, TCG_COND_TSTNE, l->addr_reg,
+                              (1u << check) - 1, true, false);
+        tcg_out_ldst_miss(s, l, 1, jcc);
+    }
+    ofs = tlb_mask_table_ofs(s, idx) + offsetof(CPUTLBDescFast, linear);
+    limit = l->is_ld ? offsetof(CPUTLBLinearPhysmap, r_limit)
+                     : offsetof(CPUTLBLinearPhysmap, w_limit);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_L1, l->addr_reg);
+    tcg_out_modrm_offset(s, OPC_SUB_GvEv | P_REXW, TCG_REG_L1, TCG_AREG0,
+                         ofs + offsetof(CPUTLBLinearPhysmap, va_base));
+    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_L0, TCG_AREG0,
+               ofs + offsetof(CPUTLBLinearPhysmap, addend));
+    /* Sample the aligned write grant anew, immediately before each store. */
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv | P_REXW, TCG_REG_L1, TCG_AREG0,
+                         ofs + limit);
+    tcg_out_ldst_miss(s, l, 0, JCC_JAE);
+    l->oi |= X86_LDST_LINEAR | (align << 16);
+    return true;
+}
+#endif
+
+#ifdef TCG_SHARED_LDST_POOL
+/*
+ * The qemu_ld/st L constraint excludes L0/L1 from all inputs. The call
+ * clobber has already freed them, except for possible load outputs. Pin
+ * only the scratch registers used by this window, up to the last member.
+ * Every member retains its own address, call clobber and fault return PC.
+ */
+static bool tcg_out_ldst_window(TCGContext *s, HostAddress *h,
+                                TCGLabelQemuLdst *l, MemOpIdx oi)
+{
+    const TCGReg entry = TCG_REG_L0, scratch = TCG_REG_L1;
+    TCGRegSet regs = l->is_ld ? 1u << entry : SOFTMMU_RESERVE_REGS;
+    TCGReg addr = l->addr_reg;
+    bool more = oi & X86_LDST_MORE;
+
+    if (oi & X86_LDST_REUSE) {
+        if ((s->reserved_regs & regs) != regs) {
+            return false;   /* The producer could not reserve its output. */
+        }
+        if (l->is_ld) {
+            tcg_out_modrm(s, OPC_TESTL | P_REXW, entry, entry);
+            tcg_out_ldst_miss(s, l, 0, JCC_JE);
+        } else {
+            /*
+             * Only the owner can replace the entry, but a remote dirty
+             * reset can set NOTDIRTY between any two guest stores.
+             */
+            tcg_out_modrm_offset(s, OPC_GRP3_Ev | P_DATA16, EXT3_TESTi,
+                                 entry, offsetof(CPUTLBEntry, addr_write));
+            tcg_out16(s, TARGET_PAGE_SIZE - 1);
+            tcg_out_ldst_miss(s, l, 0, JCC_JNE);
+            h->index = scratch;
+        }
+        if (!more) {
+            s->reserved_regs &= ~regs;
+        }
+    } else {
+        unsigned span = extract32(oi, 16, 12);
+        unsigned align = h->aa.align;
+        unsigned size = memop_size(get_memop(oi));
+
+        if (!more || s->reg_to_temp[entry] ||
+            (!l->is_ld && s->reg_to_temp[scratch])) {
+            return false;
+        }
+        tcg_debug_assert(span >= size && span <= TARGET_PAGE_SIZE);
+        s->reserved_regs |= regs;
+        tcg_out_tlb_cmp(s, l, 0, false, true);
+        tcg_out_ldst_miss(s, l, 0, JCC_JNE);
+
+        /* XOR with the bare tag yields the page offset. Rotate any bad
+         * alignment bits to the top for a single unsigned range test. */
+        tgen_arithr(s, ARITH_XOR, scratch, addr);
+        if (oi & X86_LDST_REVERSE) {
+            tgen_arithi(s, ARITH_SUB, scratch, span - size, 0);
+        }
+        if (align) {
+            tcg_out_shifti(s, SHIFT_ROR, scratch, align);
+        }
+        tgen_arithi(s, ARITH_CMP, scratch,
+                    (TARGET_PAGE_SIZE - span) >> align, 0);
+        tcg_out_ldst_miss(s, l, 1, JCC_JA);
+        h->index = l->is_ld ? entry : scratch;
+        tcg_out_ld(s, TCG_TYPE_PTR, h->index, entry,
+                   offsetof(CPUTLBEntry, addend));
+    }
+    if (more) {
+        l->oi |= X86_LDST_MORE;
+    }
+    return true;
+}
+#endif
+
+static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, HostAddress *h,
+                                           TCGReg addr, MemOpIdx oi, bool is_ld)
+{
+    TCGLabelQemuLdst *ldst = new_ldst_label(s);
+    MemOp opc = get_memop(oi);
+    MemOp s_bits = opc & MO_SIZE;
+
+    h->index = TCG_REG_L0;
+    h->ofs = 0;
+    h->seg = 0;
+    h->base = addr;
+    h->aa = atom_and_align_for_opc(s, opc, MO_ATOM_IFALIGN, s_bits == MO_128);
+    ldst->is_ld = is_ld;
+    ldst->oi = oi;
+    ldst->addr_reg = addr;
+#ifdef TCG_SHARED_LDST_POOL
+    if (oi & (X86_LDST_MORE | X86_LDST_REUSE)) {
+        ldst->oi &= UINT16_MAX | X86_LDST_FP_PAIR;
+    }
+    if ((oi & (X86_LDST_FP_PAIR | X86_LDST_MORE)) &&
+        (opc & MO_ATOM_MASK) == MO_ATOM_WITHIN16_PAIR) {
+        /* Match the element alignment assumed by a64_ldst_window. */
+        h->aa.align = s_bits - 1;
+    }
+#endif
+#if defined(SINAPIS_SHADOW_INLINE) && !defined(CONFIG_PLUGIN)
+    if (!(opc & MO_BSWAP) && s_bits <= MO_128 && h->aa.align <= s_bits &&
+        sinapis_out_shadow_access(s, ldst, h->aa.align, 1u << s_bits)) {
+        return ldst;
+    }
+#endif
+#ifdef TCG_SHARED_LDST_POOL
+    if ((oi & (X86_LDST_REUSE | X86_LDST_MORE)) &&
+        tcg_out_ldst_window(s, h, ldst, oi)) {
+        return ldst;
+    }
+#endif
+#ifdef X86_LDST_LINEAR
+    /* Skip all window members, even if register reservation failed. */
+    if (!(oi & (X86_LDST_REUSE | X86_LDST_MORE)) &&
+        tcg_out_linear_physmap(s, ldst, h->aa.align, s_bits)) {
+        return ldst;
+    }
+#endif
+    tcg_out_tlb_cmp(s, ldst, h->aa.align, false, false);
+    tcg_out_ldst_miss(s, ldst, 0, JCC_JNE);
+    tcg_out_tlb_addend(s);
+    return ldst;
+}
+
+/*
+ * R13 as SIB base requires a displacement even at offset zero. With
+ * scale one the addend can be the base instead. Keep the original VA
+ * for the dynamic VMOVDQA alignment test on Intel hosts.
+ */
+static inline TCGReg tcg_ldst_short_sib(HostAddress *h)
+{
+    TCGReg addr = h->base;
+
+    if (TCG_TARGET_REG_BITS == 64 && addr == TCG_REG_R13 &&
+        h->index >= 0 && h->ofs == 0) {
+        h->base = h->index;
+        h->index = addr;
+    }
+    return addr;
+}
+
+static void tcg_out_qemu_ld_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
+                                   HostAddress h, TCGType type, MemOp memop)
+{
+    TCGReg addr = tcg_ldst_short_sib(&h);
+    bool use_movbe = false;
+    int rexw = (type == TCG_TYPE_I32 ? 0 : P_REXW);
+    int movop = OPC_MOVL_GvEv;
+
+    /* Do big-endian loads with movbe.  */
+    if (memop & MO_BSWAP) {
+        tcg_debug_assert(have_movbe);
+        use_movbe = true;
+        movop = OPC_MOVBE_GyMy;
+    }
+
+    switch (memop & MO_SSIZE) {
+    case MO_UB:
+        tcg_out_modrm_sib_offset(s, OPC_MOVZBL + h.seg, datalo,
+                                 h.base, h.index, 0, h.ofs);
+        break;
+    case MO_SB:
+        tcg_out_modrm_sib_offset(s, OPC_MOVSBL + rexw + h.seg, datalo,
+                                 h.base, h.index, 0, h.ofs);
+        break;
+    case MO_UW:
+        if (use_movbe) {
+            /* There is no extending movbe; only low 16-bits are modified.  */
+            if (datalo != h.base && datalo != h.index) {
+                /* XOR breaks dependency chains.  */
+                tgen_arithr(s, ARITH_XOR, datalo, datalo);
+                tcg_out_modrm_sib_offset(s, OPC_MOVBE_GyMy + P_DATA16 + h.seg,
+                                         datalo, h.base, h.index, 0, h.ofs);
+            } else {
+                tcg_out_modrm_sib_offset(s, OPC_MOVBE_GyMy + P_DATA16 + h.seg,
+                                         datalo, h.base, h.index, 0, h.ofs);
+                tcg_out_ext16u(s, datalo, datalo);
+            }
+        } else {
+            tcg_out_modrm_sib_offset(s, OPC_MOVZWL + h.seg, datalo,
+                                     h.base, h.index, 0, h.ofs);
+        }
+        break;
+    case MO_SW:
+        if (use_movbe) {
+            tcg_out_modrm_sib_offset(s, OPC_MOVBE_GyMy + P_DATA16 + h.seg,
+                                     datalo, h.base, h.index, 0, h.ofs);
+            tcg_out_ext16s(s, type, datalo, datalo);
+        } else {
+            tcg_out_modrm_sib_offset(s, OPC_MOVSWL + rexw + h.seg,
+                                     datalo, h.base, h.index, 0, h.ofs);
+        }
+        break;
+    case MO_UL:
+        tcg_out_modrm_sib_offset(s, movop + h.seg, datalo,
+                                 h.base, h.index, 0, h.ofs);
+        break;
+#if TCG_TARGET_REG_BITS == 64
+    case MO_SL:
+        if (use_movbe) {
+            tcg_out_modrm_sib_offset(s, OPC_MOVBE_GyMy + h.seg, datalo,
+                                     h.base, h.index, 0, h.ofs);
+            tcg_out_ext32s(s, datalo, datalo);
+        } else {
+            tcg_out_modrm_sib_offset(s, OPC_MOVSLQ + h.seg, datalo,
+                                     h.base, h.index, 0, h.ofs);
+        }
+        break;
+#endif
+    case MO_UQ:
+        if (TCG_TARGET_REG_BITS == 64) {
+            tcg_out_modrm_sib_offset(s, movop + P_REXW + h.seg, datalo,
+                                     h.base, h.index, 0, h.ofs);
+            break;
+        }
+        if (use_movbe) {
+            TCGReg t = datalo;
+            datalo = datahi;
+            datahi = t;
+        }
+        if (h.base == datalo || h.index == datalo) {
+            tcg_out_modrm_sib_offset(s, OPC_LEA, datahi,
+                                     h.base, h.index, 0, h.ofs);
+            tcg_out_modrm_offset(s, movop + h.seg, datalo, datahi, 0);
+            tcg_out_modrm_offset(s, movop + h.seg, datahi, datahi, 4);
+        } else {
+            tcg_out_modrm_sib_offset(s, movop + h.seg, datalo,
+                                     h.base, h.index, 0, h.ofs);
+            tcg_out_modrm_sib_offset(s, movop + h.seg, datahi,
+                                     h.base, h.index, 0, h.ofs + 4);
+        }
+        break;
+
+    case MO_128:
+        tcg_debug_assert(TCG_TARGET_REG_BITS == 64);
+
+        /*
+         * Without 16-byte atomicity, use integer regs.
+         * That is where we want the data, and it allows bswaps.
+         */
+        if (h.aa.atom < MO_128) {
+            if (use_movbe) {
+                TCGReg t = datalo;
+                datalo = datahi;
+                datahi = t;
+            }
+            if (h.base == datalo || h.index == datalo) {
+                tcg_out_modrm_sib_offset(s, OPC_LEA + P_REXW, datahi,
+                                         h.base, h.index, 0, h.ofs);
+                tcg_out_modrm_offset(s, movop + P_REXW + h.seg,
+                                     datalo, datahi, 0);
+                tcg_out_modrm_offset(s, movop + P_REXW + h.seg,
+                                     datahi, datahi, 8);
+            } else {
+                tcg_out_modrm_sib_offset(s, movop + P_REXW + h.seg, datalo,
+                                         h.base, h.index, 0, h.ofs);
+                tcg_out_modrm_sib_offset(s, movop + P_REXW + h.seg, datahi,
+                                         h.base, h.index, 0, h.ofs + 8);
+            }
+            break;
+        }
+
+        /*
+         * With 16-byte atomicity, a vector load is required.
+         * If we already have 16-byte alignment, then VMOVDQA always works.
+         * Else if VMOVDQU has atomicity with dynamic alignment, use that.
+         * Else use we require a runtime test for alignment for VMOVDQA;
+         * use VMOVDQU on the unaligned nonatomic path for simplicity.
+         */
+        if (h.aa.align >= MO_128) {
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQA_VxWx + h.seg,
+                                         TCG_TMP_VEC, 0,
+                                         h.base, h.index, 0, h.ofs);
+        } else if (cpuinfo & CPUINFO_ATOMIC_VMOVDQU) {
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_VxWx + h.seg,
+                                         TCG_TMP_VEC, 0,
+                                         h.base, h.index, 0, h.ofs);
+        } else {
+            TCGLabel *l1 = gen_new_label();
+            TCGLabel *l2 = gen_new_label();
+            int jcc;
+
+            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, addr, 15, true, false);
+            tcg_out_jxx(s, jcc, l1, true);
+
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQA_VxWx + h.seg,
+                                         TCG_TMP_VEC, 0,
+                                         h.base, h.index, 0, h.ofs);
+            tcg_out_jxx(s, JCC_JMP, l2, true);
+
+            tcg_out_label(s, l1);
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_VxWx + h.seg,
+                                         TCG_TMP_VEC, 0,
+                                         h.base, h.index, 0, h.ofs);
+            tcg_out_label(s, l2);
+        }
+        tcg_out_vec_to_pair(s, TCG_TYPE_I64, datalo, datahi, TCG_TMP_VEC);
+        break;
+
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void tgen_qemu_ld(TCGContext *s, TCGType type, TCGReg data,
+                         TCGReg addr, MemOpIdx oi)
+{
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+
+    ldst = prepare_host_addr(s, &h, addr, oi, true);
+    tcg_out_qemu_ld_direct(s, data, -1, h, type, get_memop(oi));
+
+    if (ldst) {
+        ldst->type = type;
+        ldst->datalo_reg = data;
+        ldst->datahi_reg = -1;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
+
+static const TCGOutOpQemuLdSt outop_qemu_ld = {
+    .base.static_constraint = C_O1_I1(r, L),
+    .out = tgen_qemu_ld,
+};
+
+static void tgen_qemu_ld2(TCGContext *s, TCGType type, TCGReg datalo,
+                          TCGReg datahi, TCGReg addr, MemOpIdx oi)
+{
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+
+    ldst = prepare_host_addr(s, &h, addr, oi, true);
+    tcg_out_qemu_ld_direct(s, datalo, datahi, h, type, get_memop(oi));
+
+    if (ldst) {
+        ldst->type = type;
+        ldst->datalo_reg = datalo;
+        ldst->datahi_reg = datahi;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
+
+static TCGConstraintSetIndex cset_qemu_ld2(TCGType type, unsigned flags)
+{
+    /* Split little-endian loads need the address through the second
+     * load. Let the high result reuse it instead of computing a copy. */
+    return x64_jit_extra ? C_N1O1_I1(r, r, L) : C_O2_I1(r, r, L);
+}
+
+static const TCGOutOpQemuLdSt2 outop_qemu_ld2 = {
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_qemu_ld2,
+    .out = tgen_qemu_ld2,
+};
+
+static void tcg_out_qemu_st_direct(TCGContext *s, TCGReg datalo, TCGReg datahi,
+                                   HostAddress h, MemOp memop)
+{
+    TCGReg addr = tcg_ldst_short_sib(&h);
+    bool use_movbe = false;
+    int movop = OPC_MOVL_EvGv;
+
+    /*
+     * Do big-endian stores with movbe or system-mode.
+     * User-only without movbe will have its swapping done generically.
+     */
+    if (memop & MO_BSWAP) {
+        tcg_debug_assert(have_movbe);
+        use_movbe = true;
+        movop = OPC_MOVBE_MyGy;
+    }
+
+    switch (memop & MO_SIZE) {
+    case MO_8:
+        /* This is handled with constraints in cset_qemu_st(). */
+        tcg_debug_assert(TCG_TARGET_REG_BITS == 64 || datalo < 4);
+        tcg_out_modrm_sib_offset(s, OPC_MOVB_EvGv + P_REXB_R + h.seg,
+                                 datalo, h.base, h.index, 0, h.ofs);
+        break;
+    case MO_16:
+        tcg_out_modrm_sib_offset(s, movop + P_DATA16 + h.seg, datalo,
+                                 h.base, h.index, 0, h.ofs);
+        break;
+    case MO_32:
+        tcg_out_modrm_sib_offset(s, movop + h.seg, datalo,
+                                 h.base, h.index, 0, h.ofs);
+        break;
+    case MO_64:
+        if (TCG_TARGET_REG_BITS == 64) {
+            tcg_out_modrm_sib_offset(s, movop + P_REXW + h.seg, datalo,
+                                     h.base, h.index, 0, h.ofs);
+        } else {
+            if (use_movbe) {
+                TCGReg t = datalo;
+                datalo = datahi;
+                datahi = t;
+            }
+            tcg_out_modrm_sib_offset(s, movop + h.seg, datalo,
+                                     h.base, h.index, 0, h.ofs);
+            tcg_out_modrm_sib_offset(s, movop + h.seg, datahi,
+                                     h.base, h.index, 0, h.ofs + 4);
+        }
+        break;
+
+    case MO_128:
+        tcg_debug_assert(TCG_TARGET_REG_BITS == 64);
+
+        /*
+         * Without 16-byte atomicity, use integer regs.
+         * That is where we have the data, and it allows bswaps.
+         */
+        if (h.aa.atom < MO_128) {
+            if (use_movbe) {
+                TCGReg t = datalo;
+                datalo = datahi;
+                datahi = t;
+            }
+            tcg_out_modrm_sib_offset(s, movop + P_REXW + h.seg, datalo,
+                                     h.base, h.index, 0, h.ofs);
+            tcg_out_modrm_sib_offset(s, movop + P_REXW + h.seg, datahi,
+                                     h.base, h.index, 0, h.ofs + 8);
+            break;
+        }
+
+        /*
+         * With 16-byte atomicity, a vector store is required.
+         * If we already have 16-byte alignment, then VMOVDQA always works.
+         * Else if VMOVDQU has atomicity with dynamic alignment, use that.
+         * Else use we require a runtime test for alignment for VMOVDQA;
+         * use VMOVDQU on the unaligned nonatomic path for simplicity.
+         */
+        tcg_out_pair_to_vec(s, TCG_TYPE_I64, TCG_TMP_VEC, datalo, datahi);
+        if (h.aa.align >= MO_128) {
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQA_WxVx + h.seg,
+                                         TCG_TMP_VEC, 0,
+                                         h.base, h.index, 0, h.ofs);
+        } else if (cpuinfo & CPUINFO_ATOMIC_VMOVDQU) {
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_WxVx + h.seg,
+                                         TCG_TMP_VEC, 0,
+                                         h.base, h.index, 0, h.ofs);
+        } else {
+            TCGLabel *l1 = gen_new_label();
+            TCGLabel *l2 = gen_new_label();
+            int jcc;
+
+            jcc = tcg_out_cmp(s, TCG_COND_TSTNE, addr, 15, true, false);
+            tcg_out_jxx(s, jcc, l1, true);
+
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQA_WxVx + h.seg,
+                                         TCG_TMP_VEC, 0,
+                                         h.base, h.index, 0, h.ofs);
+            tcg_out_jxx(s, JCC_JMP, l2, true);
+
+            tcg_out_label(s, l1);
+            tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_WxVx + h.seg,
+                                         TCG_TMP_VEC, 0,
+                                         h.base, h.index, 0, h.ofs);
+            tcg_out_label(s, l2);
+        }
+        break;
+
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void tgen_qemu_st(TCGContext *s, TCGType type, TCGReg data,
+                         TCGReg addr, MemOpIdx oi)
+{
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+
+    ldst = prepare_host_addr(s, &h, addr, oi, false);
+    tcg_out_qemu_st_direct(s, data, -1, h, get_memop(oi));
+
+    if (ldst) {
+        ldst->type = type;
+        ldst->datalo_reg = data;
+        ldst->datahi_reg = -1;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
+
+static TCGConstraintSetIndex cset_qemu_st(TCGType type, unsigned flags)
+{
+    return flags == MO_8 ? C_O0_I2(s, L) : C_O0_I2(L, L);
+}
+
+static const TCGOutOpQemuLdSt outop_qemu_st = {
+    .base.static_constraint =
+        TCG_TARGET_REG_BITS == 32 ? C_Dynamic : C_O0_I2(L, L),
+    .base.dynamic_constraint =
+        TCG_TARGET_REG_BITS == 32 ? cset_qemu_st : NULL,
+    .out = tgen_qemu_st,
+};
+
+static void tgen_qemu_st2(TCGContext *s, TCGType type, TCGReg datalo,
+                          TCGReg datahi, TCGReg addr, MemOpIdx oi)
+{
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+
+    ldst = prepare_host_addr(s, &h, addr, oi, false);
+    tcg_out_qemu_st_direct(s, datalo, datahi, h, get_memop(oi));
+
+    if (ldst) {
+        ldst->type = type;
+        ldst->datalo_reg = datalo;
+        ldst->datahi_reg = datahi;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
+
+static const TCGOutOpQemuLdSt2 outop_qemu_st2 = {
+    .base.static_constraint = C_O0_I3(L, L, L),
+    .out = tgen_qemu_st2,
+};
+
+static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
+{
+    /* Reuse the zeroing that exists for goto_ptr.  */
+    if (a0 == 0) {
+        tcg_out_jmp(s, tcg_code_gen_epilogue);
+    } else {
+        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_EAX, a0);
+        tcg_out_jmp(s, tb_ret_addr);
+    }
+}
+
+static void tcg_out_goto_tb(TCGContext *s, int which)
+{
+    /*
+     * Jump displacement must be aligned for atomic patching;
+     * see if we need to add extra nops before jump
+     */
+    int gap = QEMU_ALIGN_PTR_UP(s->code_ptr + 1, 4) - s->code_ptr;
+    if (gap != 1) {
+        tcg_out_nopn(s, gap - 1);
+    }
+    tcg_out8(s, OPC_JMP_long); /* jmp im */
+    set_jmp_insn_offset(s, which);
+    tcg_out32(s, 0);
+    set_jmp_reset_offset(s, which);
+}
+
+static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)
+{
+    /* Jump to the given host address (could be epilogue) */
+    tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, a0);
+}
+
+#ifndef SINAPIS_X64_COMPACT_TB
+void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+                              uintptr_t jmp_rx, uintptr_t jmp_rw)
+{
+    /* patch the branch destination */
+    uintptr_t addr = tb->jmp_target_addr[n];
+    qatomic_set((int32_t *)jmp_rw, addr - (jmp_rx + 4));
+    /* no need to flush icache explicitly */
+}
+#endif
+
+
+static void tgen_add(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (a0 == a1) {
+        tgen_arithr(s, ARITH_ADD + rexw, a0, a2);
+    } else if (a0 == a2) {
+        tgen_arithr(s, ARITH_ADD + rexw, a0, a1);
+    } else {
+        tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, a2, 0, 0);
+    }
+}
+
+static void tgen_addi(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (a0 == a1) {
+        tgen_arithi(s, ARITH_ADD + rexw, a0, a2, false);
+    } else {
+        tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, -1, 0, a2);
+    }
+}
+
+static const TCGOutOpBinary outop_add = {
+    .base.static_constraint = C_O1_I2(r, r, re),
+    .out_rrr = tgen_add,
+    .out_rri = tgen_addi,
+};
+
+#ifdef TCG_TARGET_HAS_addsub_cv
+static const TCGOutOp outop_addsub_cv = {
+    .static_constraint = C_O3_I3(r, r, r, 0, re, ri),
+};
+
+static void tcg_out_invert_carry(TCGContext *s)
+{
+    tcg_out8(s, 0xf5); /* CMC */
+}
+
+static void tcg_out_addsub_cv(TCGContext *s, TCGType type, TCGReg dst,
+                              TCGReg cf, TCGReg vf, tcg_target_long rhs,
+                              bool imm, TCGArg cin, bool cin_imm,
+                              bool sub, bool need_c, bool need_v)
+{
+    bool carry = s->carry_live || !cin_imm || cin != sub;
+    int opc = sub ? (carry ? ARITH_SBB : ARITH_SUB)
+                  : (carry ? ARITH_ADC : ARITH_ADD);
+    bool clear = need_c && !s->carry_live &&
+                 (imm || rhs != cf) && (cin_imm || cin != cf);
+
+    /* A dead input, including the old C flag, can share the new C register. */
+    if (clear) {
+        tgen_arithr(s, ARITH_XOR, cf, cf);
+    }
+    if (!cin_imm) {
+        if (sub) {
+            /* SBB subtracts one when C is clear in the guest. */
+            tgen_arithi(s, ARITH_CMP, cin, 1, true);
+        } else {
+            tcg_out_modrm(s, OPC_GRPBT, OPC_GRPBT_BT, cin);
+            tcg_out8(s, 0);
+        }
+    } else if (carry && !s->carry_live) {
+        tcg_out8(s, OPC_STC);
+    }
+    opc |= type == TCG_TYPE_I64 ? P_REXW : 0;
+    if (imm) {
+        /* Preserve carry and overflow even for +/-1 and 128. */
+        tgen_arithi(s, opc, dst, rhs, true);
+    } else {
+        tgen_arithr(s, opc, dst, rhs);
+    }
+    if (need_c) {
+        tcg_out_modrm(s, OPC_SETCC | (sub ? JCC_JAE : JCC_JB), 0, cf);
+        if (!clear) {
+            tcg_out_ext8u(s, cf, cf);
+        }
+    }
+    if (need_v) {
+        /* SETcc and MOVZX preserve OF. The shift discards stale bits. */
+        tcg_out_modrm(s, OPC_SETCC | JCC_JO, 0, vf);
+        tcg_out_shifti(s, SHIFT_SHL, vf, 31);
+    }
+}
+#endif
+
+static void tgen_addco(TCGContext *s, TCGType type,
+                       TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithr(s, ARITH_ADD + rexw, a0, a2);
+}
+
+static void tgen_addco_imm(TCGContext *s, TCGType type,
+                           TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithi(s, ARITH_ADD + rexw, a0, a2, true);
+}
+
+static const TCGOutOpBinary outop_addco = {
+    .base.static_constraint = C_O1_I2(r, 0, re),
+    .out_rrr = tgen_addco,
+    .out_rri = tgen_addco_imm,
+};
+
+static void tgen_addcio(TCGContext *s, TCGType type,
+                        TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithr(s, ARITH_ADC + rexw, a0, a2);
+}
+
+static void tgen_addcio_imm(TCGContext *s, TCGType type,
+                            TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithi(s, ARITH_ADC + rexw, a0, a2, true);
+}
+
+static const TCGOutOpBinary outop_addcio = {
+    .base.static_constraint = C_O1_I2(r, 0, re),
+    .out_rrr = tgen_addcio,
+    .out_rri = tgen_addcio_imm,
+};
+
+static void tgen_addci_rrr(TCGContext *s, TCGType type,
+                           TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    /* Because "0O" is not a valid constraint, we must match ourselves. */
+    if (a0 == a2) {
+        tgen_addcio(s, type, a0, a0, a1);
+    } else {
+        tcg_out_mov(s, type, a0, a1);
+        tgen_addcio(s, type, a0, a0, a2);
+    }
+}
+
+static void tgen_addci_rri(TCGContext *s, TCGType type,
+                           TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    tcg_out_mov(s, type, a0, a1);
+    tgen_addcio_imm(s, type, a0, a0, a2);
+}
+
+static void tgen_addci_rir(TCGContext *s, TCGType type,
+                           TCGReg a0, tcg_target_long a1, TCGReg a2)
+{
+    tgen_addci_rri(s, type, a0, a2, a1);
+}
+
+static void tgen_addci_rii(TCGContext *s, TCGType type, TCGReg a0,
+                           tcg_target_long a1, tcg_target_long a2)
+{
+    if (a2 == 0) {
+        /* Implement 0 + 0 + C with -(x - x - c). */
+        tgen_arithr(s, ARITH_SBB, a0, a0);
+        tcg_out_modrm(s, OPC_GRP3_Ev, EXT3_NEG, a0);
+    } else {
+        tcg_out_movi(s, type, a0, a2);
+        tgen_addcio_imm(s, type, a0, a0, a1);
+    }
+}
+
+static const TCGOutOpAddSubCarry outop_addci = {
+    .base.static_constraint = C_O1_I2(r, rO, re),
+    .out_rrr = tgen_addci_rrr,
+    .out_rri = tgen_addci_rri,
+    .out_rir = tgen_addci_rir,
+    .out_rii = tgen_addci_rii,
+};
+
+static void tcg_out_set_carry(TCGContext *s)
+{
+    tcg_out8(s, OPC_STC);
+}
+
+static void tgen_and(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithr(s, ARITH_AND + rexw, a0, a2);
+}
+
+static void tgen_andi(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithi(s, ARITH_AND + rexw, a0, a2, false);
+}
+
+static const TCGOutOpBinary outop_and = {
+    .base.static_constraint = C_O1_I2(r, 0, reZ),
+    .out_rrr = tgen_and,
+    .out_rri = tgen_andi,
+};
+
+static void tgen_andc(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_vex_modrm(s, OPC_ANDN + rexw, a0, a2, a1);
+}
+
+static TCGConstraintSetIndex cset_andc(TCGType type, unsigned flags)
+{
+    return have_bmi1 ? C_O1_I2(r, r, r) : C_NotImplemented;
+}
+
+static const TCGOutOpBinary outop_andc = {
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_andc,
+    .out_rrr = tgen_andc,
+};
+
+static void tgen_clz(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    int jcc;
+
+    if (have_lzcnt) {
+        tcg_out_modrm(s, OPC_LZCNT + rexw, a0, a1);
+        jcc = JCC_JB;
+    } else {
+        /* Recall that the output of BSR is the index not the count.  */
+        tcg_out_modrm(s, OPC_BSR + rexw, a0, a1);
+        tgen_arithi(s, ARITH_XOR + rexw, a0, rexw ? 63 : 31, 0);
+
+        /* Since we have destroyed the flags from BSR, we have to re-test.  */
+        jcc = tcg_out_cmp(s, TCG_COND_EQ, a1, 0, 1, rexw);
+    }
+    tcg_out_cmov(s, jcc, rexw, a0, a2);
+}
+
+static void tgen_clzi(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_LZCNT + rexw, a0, a1);
+}
+
+static TCGConstraintSetIndex cset_clz(TCGType type, unsigned flags)
+{
+    return have_lzcnt ? C_N1_I2(r, r, rW) : C_N1_I2(r, r, r);
+}
+
+static const TCGOutOpBinary outop_clz = {
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_clz,
+    .out_rrr = tgen_clz,
+    .out_rri = tgen_clzi,
+};
+
+static void tgen_ctpop(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_POPCNT + rexw, a0, a1);
+}
+
+static TCGConstraintSetIndex cset_ctpop(TCGType type, unsigned flags)
+{
+    return have_popcnt ? C_O1_I1(r, r) : C_NotImplemented;
+}
+
+static const TCGOutOpUnary outop_ctpop = {
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_ctpop,
+    .out_rr = tgen_ctpop,
+};
+
+static void tgen_ctz(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    int jcc;
+
+    if (have_bmi1) {
+        tcg_out_modrm(s, OPC_TZCNT + rexw, a0, a1);
+        jcc = JCC_JB;
+    } else {
+        tcg_out_modrm(s, OPC_BSF + rexw, a0, a1);
+        jcc = JCC_JE;
+    }
+    tcg_out_cmov(s, jcc, rexw, a0, a2);
+}
+
+static void tgen_ctzi(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_TZCNT + rexw, a0, a1);
+}
+
+static TCGConstraintSetIndex cset_ctz(TCGType type, unsigned flags)
+{
+    return have_bmi1 ? C_N1_I2(r, r, rW) : C_N1_I2(r, r, r);
+}
+
+static const TCGOutOpBinary outop_ctz = {
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_ctz,
+    .out_rrr = tgen_ctz,
+    .out_rri = tgen_ctzi,
+};
+
+static const TCGOutOpBinary outop_divs = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static void tgen_divs2(TCGContext *s, TCGType type,
+                       TCGReg a0, TCGReg a1, TCGReg a4)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_IDIV, a4);
+}
+
+static const TCGOutOpDivRem outop_divs2 = {
+    .base.static_constraint = C_O2_I3(a, d, 0, 1, r),
+    .out_rr01r = tgen_divs2,
+};
+
+static const TCGOutOpBinary outop_divu = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static void tgen_divu2(TCGContext *s, TCGType type,
+                       TCGReg a0, TCGReg a1, TCGReg a4)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_DIV, a4);
+}
+
+static const TCGOutOpDivRem outop_divu2 = {
+    .base.static_constraint = C_O2_I3(a, d, 0, 1, r),
+    .out_rr01r = tgen_divu2,
+};
+
+static const TCGOutOpBinary outop_eqv = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+#if TCG_TARGET_REG_BITS == 64
+static void tgen_extrh_i64_i32(TCGContext *s, TCGType t, TCGReg a0, TCGReg a1)
+{
+    tcg_out_shifti(s, SHIFT_SHR + P_REXW, a0, 32);
+}
+
+static const TCGOutOpUnary outop_extrh_i64_i32 = {
+    .base.static_constraint = C_O1_I1(r, 0),
+    .out_rr = tgen_extrh_i64_i32,
+};
+#endif /* TCG_TARGET_REG_BITS == 64 */
+
+static void tgen_mul(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_IMUL_GvEv + rexw, a0, a2);
+}
+
+static void tgen_muli(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (a2 == (int8_t)a2) {
+        tcg_out_modrm(s, OPC_IMUL_GvEvIb + rexw, a0, a0);
+        tcg_out8(s, a2);
+    } else {
+        tcg_out_modrm(s, OPC_IMUL_GvEvIz + rexw, a0, a0);
+        tcg_out32(s, a2);
+    }
+}
+
+static const TCGOutOpBinary outop_mul = {
+    .base.static_constraint = C_O1_I2(r, 0, re),
+    .out_rrr = tgen_mul,
+    .out_rri = tgen_muli,
+};
+
+static void tgen_muls2(TCGContext *s, TCGType type,
+                       TCGReg a0, TCGReg a1, TCGReg a2, TCGReg a3)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_IMUL, a3);
+}
+
+static const TCGOutOpMul2 outop_muls2 = {
+    .base.static_constraint = C_O2_I2(a, d, a, r),
+    .out_rrrr = tgen_muls2,
+};
+
+static const TCGOutOpBinary outop_mulsh = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static const TCGOutOpBinary outop_muluh = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static void tgen_mulu2(TCGContext *s, TCGType type,
+                       TCGReg a0, TCGReg a1, TCGReg a2, TCGReg a3)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_MUL, a3);
+}
+
+static const TCGOutOpMul2 outop_mulu2 = {
+    .base.static_constraint = C_O2_I2(a, d, a, r),
+    .out_rrrr = tgen_mulu2,
+};
+
+static const TCGOutOpBinary outop_nand = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static const TCGOutOpBinary outop_nor = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static void tgen_or(TCGContext *s, TCGType type,
+                    TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithr(s, ARITH_OR + rexw, a0, a2);
+}
+
+static void tgen_ori(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithi(s, ARITH_OR + rexw, a0, a2, false);
+}
+
+static const TCGOutOpBinary outop_or = {
+    .base.static_constraint = C_O1_I2(r, 0, re),
+    .out_rrr = tgen_or,
+    .out_rri = tgen_ori,
+};
+
+static const TCGOutOpBinary outop_orc = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static const TCGOutOpBinary outop_rems = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static const TCGOutOpBinary outop_remu = {
+    .base.static_constraint = C_NotImplemented,
+};
+
+static void tgen_rotl(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_SHIFT_cl + rexw, SHIFT_ROL, a0);
+}
+
+static void tgen_rotli(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_shifti(s, SHIFT_ROL + rexw, a0, a2);
+}
+
+static const TCGOutOpBinary outop_rotl = {
+    .base.static_constraint = C_O1_I2(r, 0, ci),
+    .out_rrr = tgen_rotl,
+    .out_rri = tgen_rotli,
+};
+
+static void tgen_rotr(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_SHIFT_cl + rexw, SHIFT_ROR, a0);
+}
+
+static void tgen_rotri(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_shifti(s, SHIFT_ROR + rexw, a0, a2);
+}
+
+static const TCGOutOpBinary outop_rotr = {
+    .base.static_constraint = C_O1_I2(r, 0, ci),
+    .out_rrr = tgen_rotr,
+    .out_rri = tgen_rotri,
+};
+
+static TCGConstraintSetIndex cset_shift(TCGType type, unsigned flags)
+{
+    return have_bmi2 ? C_O1_I2(r, r, ri) : C_O1_I2(r, 0, ci);
+}
+
+static void tgen_sar(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    if (have_bmi2) {
+        tcg_out_vex_modrm(s, OPC_SARX + rexw, a0, a2, a1);
+    } else {
+        tcg_out_modrm(s, OPC_SHIFT_cl + rexw, SHIFT_SAR, a0);
+    }
+}
+
+static void tgen_sari(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    tcg_out_mov(s, type, a0, a1);
+    tcg_out_shifti(s, SHIFT_SAR + rexw, a0, a2);
+}
+
+static const TCGOutOpBinary outop_sar = {
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_shift,
+    .out_rrr = tgen_sar,
+    .out_rri = tgen_sari,
+};
+
+static void tgen_shl(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    if (have_bmi2) {
+        tcg_out_vex_modrm(s, OPC_SHLX + rexw, a0, a2, a1);
+    } else {
+        tcg_out_modrm(s, OPC_SHIFT_cl + rexw, SHIFT_SHL, a0);
+    }
+}
+
+static void tgen_shli(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    /* For small constant 3-operand shift, use LEA.  */
+    if (a0 != a1 && a2 >= 1 && a2 <= 3) {
+        if (a2 == 1) {
+            /* shl $1,a1,a0 -> lea (a1,a1),a0 */
+            tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, a1, a1, 0, 0);
+        } else {
+            /* shl $n,a1,a0 -> lea 0(,a1,n),a0 */
+            tcg_out_modrm_sib_offset(s, OPC_LEA + rexw, a0, -1, a1, a2, 0);
+        }
+        return;
+    }
+    tcg_out_mov(s, type, a0, a1);
+    tcg_out_shifti(s, SHIFT_SHL + rexw, a0, a2);
+}
+
+static const TCGOutOpBinary outop_shl = {
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_shift,
+    .out_rrr = tgen_shl,
+    .out_rri = tgen_shli,
+};
+
+static void tgen_shr(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    if (have_bmi2) {
+        tcg_out_vex_modrm(s, OPC_SHRX + rexw, a0, a2, a1);
+    } else {
+        tcg_out_modrm(s, OPC_SHIFT_cl + rexw, SHIFT_SHR, a0);
+    }
+}
+
+static void tgen_shri(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    tcg_out_mov(s, type, a0, a1);
+    tcg_out_shifti(s, SHIFT_SHR + rexw, a0, a2);
+}
+
+static const TCGOutOpBinary outop_shr = {
+    .base.static_constraint = C_Dynamic,
+    .base.dynamic_constraint = cset_shift,
+    .out_rrr = tgen_shr,
+    .out_rri = tgen_shri,
+};
+
+static void tgen_sub(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithr(s, ARITH_SUB + rexw, a0, a2);
+}
+
+static const TCGOutOpSubtract outop_sub = {
+    .base.static_constraint = C_O1_I2(r, 0, r),
+    .out_rrr = tgen_sub,
+};
+
+static void tgen_subbo_rri(TCGContext *s, TCGType type,
+                           TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithi(s, ARITH_SUB + rexw, a0, a2, 1);
+}
+
+static const TCGOutOpAddSubCarry outop_subbo = {
+    .base.static_constraint = C_O1_I2(r, 0, re),
+    .out_rrr = tgen_sub,
+    .out_rri = tgen_subbo_rri,
+};
+
+static void tgen_subbio_rrr(TCGContext *s, TCGType type,
+                            TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithr(s, ARITH_SBB + rexw, a0, a2);
+}
+
+static void tgen_subbio_rri(TCGContext *s, TCGType type,
+                            TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithi(s, ARITH_SBB + rexw, a0, a2, 1);
+}
+
+static const TCGOutOpAddSubCarry outop_subbio = {
+    .base.static_constraint = C_O1_I2(r, 0, re),
+    .out_rrr = tgen_subbio_rrr,
+    .out_rri = tgen_subbio_rri,
+};
+
+#define outop_subbi  outop_subbio
+
+static void tcg_out_set_borrow(TCGContext *s)
+{
+    tcg_out8(s, OPC_STC);
+}
+
+static void tgen_xor(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithr(s, ARITH_XOR + rexw, a0, a2);
+}
+
+static void tgen_xori(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tgen_arithi(s, ARITH_XOR + rexw, a0, a2, false);
+}
+
+static const TCGOutOpBinary outop_xor = {
+    .base.static_constraint = C_O1_I2(r, 0, re),
+    .out_rrr = tgen_xor,
+    .out_rri = tgen_xori,
+};
+
+static void tgen_bswap16(TCGContext *s, TCGType type,
+                         TCGReg a0, TCGReg a1, unsigned flags)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    if (flags & TCG_BSWAP_OS) {
+        /* Output must be sign-extended. */
+        if (rexw) {
+            tcg_out_bswap64(s, a0);
+            tcg_out_shifti(s, SHIFT_SAR + rexw, a0, 48);
+        } else {
+            tcg_out_bswap32(s, a0);
+            tcg_out_shifti(s, SHIFT_SAR, a0, 16);
+        }
+    } else if ((flags & (TCG_BSWAP_IZ | TCG_BSWAP_OZ)) == TCG_BSWAP_OZ) {
+        /* Output must be zero-extended, but input isn't. */
+        tcg_out_bswap32(s, a0);
+        tcg_out_shifti(s, SHIFT_SHR, a0, 16);
+    } else {
+        tcg_out_rolw_8(s, a0);
+    }
+}
+
+static const TCGOutOpBswap outop_bswap16 = {
+    .base.static_constraint = C_O1_I1(r, 0),
+    .out_rr = tgen_bswap16,
+};
+
+static void tgen_bswap32(TCGContext *s, TCGType type,
+                         TCGReg a0, TCGReg a1, unsigned flags)
+{
+    tcg_out_bswap32(s, a0);
+    if (flags & TCG_BSWAP_OS) {
+        tcg_out_ext32s(s, a0, a0);
+    }
+}
+
+static const TCGOutOpBswap outop_bswap32 = {
+    .base.static_constraint = C_O1_I1(r, 0),
+    .out_rr = tgen_bswap32,
+};
+
+#if TCG_TARGET_REG_BITS == 64
+static void tgen_bswap64(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    tcg_out_bswap64(s, a0);
+}
+
+static const TCGOutOpUnary outop_bswap64 = {
+    .base.static_constraint = C_O1_I1(r, 0),
+    .out_rr = tgen_bswap64,
+};
+#endif
+
+static void tgen_neg(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NEG, a0);
+}
+
+static const TCGOutOpUnary outop_neg = {
+    .base.static_constraint = C_O1_I1(r, 0),
+    .out_rr = tgen_neg,
+};
+
+static void tgen_not(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm(s, OPC_GRP3_Ev + rexw, EXT3_NOT, a0);
+}
+
+static const TCGOutOpUnary outop_not = {
+    .base.static_constraint = C_O1_I1(r, 0),
+    .out_rr = tgen_not,
+};
+
+static void tgen_deposit(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
+                         TCGReg a2, unsigned ofs, unsigned len)
+{
+    if (ofs == 0 && len == 8) {
+        tcg_out_modrm(s, OPC_MOVB_EvGv | P_REXB_R | P_REXB_RM, a2, a0);
+    } else if (ofs == 0 && len == 16) {
+        tcg_out_modrm(s, OPC_MOVL_EvGv | P_DATA16, a2, a0);
+    } else if (TCG_TARGET_REG_BITS == 32 && ofs == 8 && len == 8) {
+        tcg_out_modrm(s, OPC_MOVB_EvGv, a2, a0 + 4);
+    } else {
+        g_assert_not_reached();
+    }
+}
+
+static void tgen_depositi(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
+                          tcg_target_long a2, unsigned ofs, unsigned len)
+{
+    if (ofs == 0 && len == 8) {
+        tcg_out_opc(s, OPC_MOVB_Ib | P_REXB_RM | LOWREGMASK(a0), 0, a0, 0);
+        tcg_out8(s, a2);
+    } else if (ofs == 0 && len == 16) {
+        tcg_out_opc(s, OPC_MOVL_Iv | P_DATA16 | LOWREGMASK(a0), 0, a0, 0);
+        tcg_out16(s, a2);
+    } else if (TCG_TARGET_REG_BITS == 32 && ofs == 8 && len == 8) {
+        tcg_out8(s, OPC_MOVB_Ib + a0 + 4);
+        tcg_out8(s, a2);
+    } else {
+        g_assert_not_reached();
+    }
+}
+
+static const TCGOutOpDeposit outop_deposit = {
+    .base.static_constraint = C_O1_I2(q, 0, qi),
+    .out_rrr = tgen_deposit,
+    .out_rri = tgen_depositi,
+};
+
+static void tgen_extract(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
+                         unsigned ofs, unsigned len)
+{
+    if (ofs == 0) {
+        switch (len) {
+        case 8:
+            tcg_out_ext8u(s, a0, a1);
+            return;
+        case 16:
+            tcg_out_ext16u(s, a0, a1);
+            return;
+        case 32:
+            tcg_out_ext32u(s, a0, a1);
+            return;
+        }
+    } else if (TCG_TARGET_REG_BITS == 64 && ofs + len == 32) {
+        /* This is a 32-bit zero-extending right shift.  */
+        tcg_out_mov(s, TCG_TYPE_I32, a0, a1);
+        tcg_out_shifti(s, SHIFT_SHR, a0, ofs);
+        return;
+    } else if (ofs == 8 && len == 8) {
+        /*
+         * On the off-chance that we can use the high-byte registers.
+         * Otherwise we emit the same ext16 + shift pattern that we
+         * would have gotten from the normal tcg-op.c expansion.
+         */
+        if (a1 < 4 && (TCG_TARGET_REG_BITS == 32 || a0 < 8)) {
+            tcg_out_modrm(s, OPC_MOVZBL, a0, a1 + 4);
+        } else {
+            tcg_out_ext16u(s, a0, a1);
+            tcg_out_shifti(s, SHIFT_SHR, a0, 8);
+        }
+        return;
+    }
+    g_assert_not_reached();
+}
+
+static const TCGOutOpExtract outop_extract = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_extract,
+};
+
+static void tgen_sextract(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
+                          unsigned ofs, unsigned len)
+{
+    if (ofs == 0) {
+        if (x64_jit_extra && a0 == TCG_REG_EAX && a1 == TCG_REG_EAX &&
+            ((type == TCG_TYPE_I32 && len == 16) ||
+             (type == TCG_TYPE_I64 && len == 32))) {
+            tcg_out_opc(s, OPC_CWDE | (len == 32 ? P_REXW : 0), 0, 0, 0);
+            return;
+        }
+        switch (len) {
+        case 8:
+            tcg_out_ext8s(s, type, a0, a1);
+            return;
+        case 16:
+            tcg_out_ext16s(s, type, a0, a1);
+            return;
+        case 32:
+            tcg_out_ext32s(s, a0, a1);
+            return;
+        }
+    } else if (ofs == 8 && len == 8) {
+        if (type == TCG_TYPE_I32 && a1 < 4 && a0 < 8) {
+            tcg_out_modrm(s, OPC_MOVSBL, a0, a1 + 4);
+        } else {
+            tcg_out_ext16s(s, type, a0, a1);
+            tgen_sari(s, type, a0, a0, 8);
+        }
+        return;
+    }
+    g_assert_not_reached();
+}
+
+static const TCGOutOpExtract outop_sextract = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_sextract,
+};
+
+static void tgen_extract2(TCGContext *s, TCGType type, TCGReg a0,
+                          TCGReg a1, TCGReg a2, unsigned shr)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+
+    /* Note that SHRD outputs to the r/m operand.  */
+    tcg_out_modrm(s, OPC_SHRD_Ib + rexw, a2, a0);
+    tcg_out8(s, shr);
+}
+
+static const TCGOutOpExtract2 outop_extract2 = {
+    .base.static_constraint = C_O1_I2(r, 0, r),
+    .out_rrr = tgen_extract2,
+};
+
+static void tgen_ld8u(TCGContext *s, TCGType type, TCGReg dest,
+                      TCGReg base, ptrdiff_t offset)
+{
+    tcg_out_modrm_offset(s, OPC_MOVZBL, dest, base, offset);
+}
+
+static const TCGOutOpLoad outop_ld8u = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out = tgen_ld8u,
+};
+
+static void tgen_ld8s(TCGContext *s, TCGType type, TCGReg dest,
+                      TCGReg base, ptrdiff_t offset)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm_offset(s, OPC_MOVSBL + rexw, dest, base, offset);
+}
+
+static const TCGOutOpLoad outop_ld8s = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out = tgen_ld8s,
+};
+
+static void tgen_ld16u(TCGContext *s, TCGType type, TCGReg dest,
+                       TCGReg base, ptrdiff_t offset)
+{
+    tcg_out_modrm_offset(s, OPC_MOVZWL, dest, base, offset);
+}
+
+static const TCGOutOpLoad outop_ld16u = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out = tgen_ld16u,
+};
+
+static void tgen_ld16s(TCGContext *s, TCGType type, TCGReg dest,
+                       TCGReg base, ptrdiff_t offset)
+{
+    int rexw = type == TCG_TYPE_I32 ? 0 : P_REXW;
+    tcg_out_modrm_offset(s, OPC_MOVSWL + rexw, dest, base, offset);
+}
+
+static const TCGOutOpLoad outop_ld16s = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out = tgen_ld16s,
+};
+
+#if TCG_TARGET_REG_BITS == 64
+static void tgen_ld32u(TCGContext *s, TCGType type, TCGReg dest,
+                       TCGReg base, ptrdiff_t offset)
+{
+    tcg_out_modrm_offset(s, OPC_MOVL_GvEv, dest, base, offset);
+}
+
+static const TCGOutOpLoad outop_ld32u = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out = tgen_ld32u,
+};
+
+static void tgen_ld32s(TCGContext *s, TCGType type, TCGReg dest,
+                       TCGReg base, ptrdiff_t offset)
+{
+    tcg_out_modrm_offset(s, OPC_MOVSLQ, dest, base, offset);
+}
+
+static const TCGOutOpLoad outop_ld32s = {
+    .base.static_constraint = C_O1_I1(r, r),
+    .out = tgen_ld32s,
+};
+#endif
+
+static void tgen_st8_r(TCGContext *s, TCGType type, TCGReg data,
+                       TCGReg base, ptrdiff_t offset)
+{
+    tcg_out_modrm_offset(s, OPC_MOVB_EvGv | P_REXB_R, data, base, offset);
+}
+
+static void tgen_st8_i(TCGContext *s, TCGType type, tcg_target_long data,
+                       TCGReg base, ptrdiff_t offset)
+{
+    tcg_out_modrm_offset(s, OPC_MOVB_EvIz, 0, base, offset);
+    tcg_out8(s, data);
+}
+
+static const TCGOutOpStore outop_st8 = {
+    .base.static_constraint = C_O0_I2(qi, r),
+    .out_r = tgen_st8_r,
+    .out_i = tgen_st8_i,
+};
+
+static void tgen_st16_r(TCGContext *s, TCGType type, TCGReg data,
+                        TCGReg base, ptrdiff_t offset)
+{
+    tcg_out_modrm_offset(s, OPC_MOVL_EvGv | P_DATA16, data, base, offset);
+}
+
+static void tgen_st16_i(TCGContext *s, TCGType type, tcg_target_long data,
+                        TCGReg base, ptrdiff_t offset)
+{
+    tcg_out_modrm_offset(s, OPC_MOVL_EvIz | P_DATA16, 0, base, offset);
+    tcg_out16(s, data);
+}
+
+static const TCGOutOpStore outop_st16 = {
+    .base.static_constraint = C_O0_I2(ri, r),
+    .out_r = tgen_st16_r,
+    .out_i = tgen_st16_i,
+};
+
+static void tgen_st_i(TCGContext *s, TCGType type, tcg_target_long data,
+                      TCGReg base, ptrdiff_t offset)
+{
+    bool ok = tcg_out_sti(s, type, data, base, offset);
+    tcg_debug_assert(ok);
+}
+
+static const TCGOutOpStore outop_st = {
+    .base.static_constraint = C_O0_I2(re, r),
+    .out_r = tcg_out_st,
+    .out_i = tgen_st_i,
+};
+
+static int const umin_insn[4] = {
+    OPC_PMINUB, OPC_PMINUW, OPC_PMINUD, OPC_VPMINUQ
+};
+
+static int const umax_insn[4] = {
+    OPC_PMAXUB, OPC_PMAXUW, OPC_PMAXUD, OPC_VPMAXUQ
+};
+
+static bool tcg_out_cmp_vec_noinv(TCGContext *s, TCGType type, unsigned vece,
+                                  TCGReg v0, TCGReg v1, TCGReg v2, TCGCond cond)
+{
+    static int const cmpeq_insn[4] = {
+        OPC_PCMPEQB, OPC_PCMPEQW, OPC_PCMPEQD, OPC_PCMPEQQ
+    };
+    static int const cmpgt_insn[4] = {
+        OPC_PCMPGTB, OPC_PCMPGTW, OPC_PCMPGTD, OPC_PCMPGTQ
+    };
+
+    enum {
+        NEED_INV  = 1,
+        NEED_SWAP = 2,
+        NEED_UMIN = 4,
+        NEED_UMAX = 8,
+        INVALID   = 16,
+    };
+    static const uint8_t cond_fixup[16] = {
+        [0 ... 15] = INVALID,
+        [TCG_COND_EQ] = 0,
+        [TCG_COND_GT] = 0,
+        [TCG_COND_NE] = NEED_INV,
+        [TCG_COND_LE] = NEED_INV,
+        [TCG_COND_LT] = NEED_SWAP,
+        [TCG_COND_GE] = NEED_SWAP | NEED_INV,
+        [TCG_COND_LEU] = NEED_UMIN,
+        [TCG_COND_GTU] = NEED_UMIN | NEED_INV,
+        [TCG_COND_GEU] = NEED_UMAX,
+        [TCG_COND_LTU] = NEED_UMAX | NEED_INV,
+    };
+    int fixup = cond_fixup[cond];
+
+    assert(!(fixup & INVALID));
+
+    if (fixup & NEED_INV) {
+        cond = tcg_invert_cond(cond);
+    }
+
+    if (fixup & NEED_SWAP) {
+        TCGReg swap = v1;
+        v1 = v2;
+        v2 = swap;
+        cond = tcg_swap_cond(cond);
+    }
+
+    if (fixup & (NEED_UMIN | NEED_UMAX)) {
+        int op = (fixup & NEED_UMIN ? umin_insn[vece] : umax_insn[vece]);
+
+        /* avx2 does not have 64-bit min/max; adjusted during expand. */
+        assert(vece <= MO_32);
+
+        tcg_out_vex_modrm_type(s, op, TCG_TMP_VEC, v1, v2, type);
+        v2 = TCG_TMP_VEC;
+        cond = TCG_COND_EQ;
+    }
+
+    switch (cond) {
+    case TCG_COND_EQ:
+        tcg_out_vex_modrm_type(s, cmpeq_insn[vece], v0, v1, v2, type);
+        break;
+    case TCG_COND_GT:
+        tcg_out_vex_modrm_type(s, cmpgt_insn[vece], v0, v1, v2, type);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    return fixup & NEED_INV;
+}
+
+static void tcg_out_cmp_vec_k1(TCGContext *s, TCGType type, unsigned vece,
+                               TCGReg v1, TCGReg v2, TCGCond cond)
+{
+    static const int cmpm_insn[2][4] = {
+        { OPC_VPCMPB, OPC_VPCMPW, OPC_VPCMPD, OPC_VPCMPQ },
+        { OPC_VPCMPUB, OPC_VPCMPUW, OPC_VPCMPUD, OPC_VPCMPUQ }
+    };
+    static const int testm_insn[4] = {
+        OPC_VPTESTMB, OPC_VPTESTMW, OPC_VPTESTMD, OPC_VPTESTMQ
+    };
+    static const int testnm_insn[4] = {
+        OPC_VPTESTNMB, OPC_VPTESTNMW, OPC_VPTESTNMD, OPC_VPTESTNMQ
+    };
+
+    static const int cond_ext[16] = {
+        [TCG_COND_EQ] = 0,
+        [TCG_COND_NE] = 4,
+        [TCG_COND_LT] = 1,
+        [TCG_COND_LTU] = 1,
+        [TCG_COND_LE] = 2,
+        [TCG_COND_LEU] = 2,
+        [TCG_COND_NEVER] = 3,
+        [TCG_COND_GE] = 5,
+        [TCG_COND_GEU] = 5,
+        [TCG_COND_GT] = 6,
+        [TCG_COND_GTU] = 6,
+        [TCG_COND_ALWAYS] = 7,
+    };
+
+    switch (cond) {
+    case TCG_COND_TSTNE:
+        tcg_out_vex_modrm_type(s, testm_insn[vece], /* k1 */ 1, v1, v2, type);
+        break;
+    case TCG_COND_TSTEQ:
+        tcg_out_vex_modrm_type(s, testnm_insn[vece], /* k1 */ 1, v1, v2, type);
+        break;
+    default:
+        tcg_out_vex_modrm_type(s, cmpm_insn[is_unsigned_cond(cond)][vece],
+                               /* k1 */ 1, v1, v2, type);
+        tcg_out8(s, cond_ext[cond]);
+        break;
+    }
+}
+
+static void tcg_out_k1_to_vec(TCGContext *s, TCGType type,
+                              unsigned vece, TCGReg dest)
+{
+    static const int movm_insn[] = {
+        OPC_VPMOVM2B, OPC_VPMOVM2W, OPC_VPMOVM2D, OPC_VPMOVM2Q
+    };
+    tcg_out_vex_modrm_type(s, movm_insn[vece], dest, 0, /* k1 */ 1, type);
+}
+
+static void tcg_out_cmp_vec(TCGContext *s, TCGType type, unsigned vece,
+                            TCGReg v0, TCGReg v1, TCGReg v2, TCGCond cond)
+{
+    /*
+     * With avx512, we have a complete set of comparisons into mask.
+     * Unless there's a single insn expansion for the comparision,
+     * expand via a mask in k1.
+     */
+    if ((vece <= MO_16 ? have_avx512bw : have_avx512dq)
+        && cond != TCG_COND_EQ
+        && cond != TCG_COND_LT
+        && cond != TCG_COND_GT) {
+        tcg_out_cmp_vec_k1(s, type, vece, v1, v2, cond);
+        tcg_out_k1_to_vec(s, type, vece, v0);
+        return;
+    }
+
+    if (tcg_out_cmp_vec_noinv(s, type, vece, v0, v1, v2, cond)) {
+        tcg_out_dupi_vec(s, type, vece, TCG_TMP_VEC, -1);
+        tcg_out_vex_modrm_type(s, OPC_PXOR, v0, v0, TCG_TMP_VEC, type);
+    }
+}
+
+static void tcg_out_cmpsel_vec_k1(TCGContext *s, TCGType type, unsigned vece,
+                                  TCGReg v0, TCGReg c1, TCGReg c2,
+                                  TCGReg v3, TCGReg v4, TCGCond cond)
+{
+    static const int vpblendm_insn[] = {
+        OPC_VPBLENDMB, OPC_VPBLENDMW, OPC_VPBLENDMD, OPC_VPBLENDMQ
+    };
+    bool z = false;
+
+    /* Swap to place constant in V4 to take advantage of zero-masking. */
+    if (!v3) {
+        z = true;
+        v3 = v4;
+        cond = tcg_invert_cond(cond);
+    }
+
+    tcg_out_cmp_vec_k1(s, type, vece, c1, c2, cond);
+    tcg_out_evex_modrm_type(s, vpblendm_insn[vece], v0, v4, v3,
+                            /* k1 */1, z, type);
+}
+
+static void tcg_out_cmpsel_vec(TCGContext *s, TCGType type, unsigned vece,
+                               TCGReg v0, TCGReg c1, TCGReg c2,
+                               TCGReg v3, TCGReg v4, TCGCond cond)
+{
+    bool inv;
+
+    if (vece <= MO_16 ? have_avx512bw : have_avx512vl) {
+        tcg_out_cmpsel_vec_k1(s, type, vece, v0, c1, c2, v3, v4, cond);
+        return;
+    }
+
+    inv = tcg_out_cmp_vec_noinv(s, type, vece, TCG_TMP_VEC, c1, c2, cond);
+
+    /*
+     * Since XMM0 is 16, the only way we get 0 into V3
+     * is via the constant zero constraint.
+     */
+    if (!v3) {
+        if (inv) {
+            tcg_out_vex_modrm_type(s, OPC_PAND, v0, TCG_TMP_VEC, v4, type);
+        } else {
+            tcg_out_vex_modrm_type(s, OPC_PANDN, v0, TCG_TMP_VEC, v4, type);
+        }
+    } else {
+        if (inv) {
+            TCGReg swap = v3;
+            v3 = v4;
+            v4 = swap;
+        }
+        tcg_out_vex_modrm_type(s, OPC_VPBLENDVB, v0, v4, v3, type);
+        tcg_out8(s, (TCG_TMP_VEC - TCG_REG_XMM0) << 4);
+    }
+}
+
+#if TCG_TARGET_HAS_fp
+/* The vector forms need AVX, as TCG only has vector types with it. */
+static bool tcg_can_emit_fp_vector(TCGOpcode opc, TCGType type, unsigned vece)
+{
+    if (!have_avx1 || (vece != MO_32 && vece != MO_64) || (type == TCG_TYPE_V64 && vece == MO_64)) { return false; }
+
+    switch (opc) {
+        case INDEX_op_add_fp   :
+        case INDEX_op_sub_fp   :
+        case INDEX_op_mul_fp   :
+        case INDEX_op_sqrt_fp  :
+        case INDEX_op_min_fp   :
+        case INDEX_op_max_fp   :
+        case INDEX_op_minnum_fp:
+        case INDEX_op_maxnum_fp:
+        case INDEX_op_neg_fp   :
+        case INDEX_op_abs_fp   :
+        case INDEX_op_cmp_fp   :
+        case INDEX_op_rint_fp  :
+        case INDEX_op_addp_fp  :
+        case INDEX_op_fpchk_fp : return true;
+        /* 0 / 0 in the unused upper lanes of a V64 would raise invalid. */
+        case INDEX_op_div_fp: return type == TCG_TYPE_V128;
+        case INDEX_op_fma_fp:
+        case INDEX_op_fms_fp: return have_fma;
+        /* No packed int64 <-> double before AVX-512. */
+        case INDEX_op_cvt_s_fp:
+        case INDEX_op_cvt_fp_s: return vece == MO_32;
+        default               : return false;
+    }
+}
+
+bool tcg_can_emit_fp_op(TCGOpcode opc, TCGType type, unsigned vece)
+{
+    switch (opc) {
+        case INDEX_op_cvtn_fp:
+        case INDEX_op_cvtl_fp:
+            /* vece is the narrow size. */
+            return type == TCG_TYPE_V128 && have_avx1 && (vece == MO_32 || (vece == MO_16 && have_f16c));
+        default: break;
+    }
+
+    if (tcg_fp_is_vector(type)) { return tcg_can_emit_fp_vector(opc, type, vece); }
+    if (type == TCG_TYPE_F16) {
+        /* Only converted to and from single, with F16C. */
+        return have_f16c && (opc == INDEX_op_cvt_fp || opc == INDEX_op_fpchk_fp);
+    }
+    if (type != TCG_TYPE_F32 && type != TCG_TYPE_F64) {
+        return opc == INDEX_op_cvt_f2i_s && (type == TCG_TYPE_I32 || type == TCG_TYPE_I64);
+    }
+
+    switch (opc) {
+        case INDEX_op_fma_fp   :
+        case INDEX_op_fms_fp   : return have_fma;
+        case INDEX_op_add_fp   :
+        case INDEX_op_sub_fp   :
+        case INDEX_op_mul_fp   :
+        case INDEX_op_div_fp   :
+        case INDEX_op_sqrt_fp  :
+        case INDEX_op_min_fp   :
+        case INDEX_op_max_fp   :
+        case INDEX_op_minnum_fp:
+        case INDEX_op_maxnum_fp:
+        case INDEX_op_neg_fp   :
+        case INDEX_op_abs_fp   :
+        case INDEX_op_cmp_fp   :
+        case INDEX_op_fcmp_fp  :
+        case INDEX_op_cvt_fp   :
+        case INDEX_op_cvt_s_i2f: return true;
+        case INDEX_op_rint_fp  : return have_sse41;
+        default                : return false;
+    }
+}
+
+bool tcg_can_emit_fp_cvt(TCGOpcode opc, TCGType type, unsigned other, TCGArg round, TCGArg fbits)
+{
+    bool fp        = type == TCG_TYPE_F32 || type == TCG_TYPE_F64;
+    bool int_other = other == TCG_TYPE_I32 || other == TCG_TYPE_I64;
+
+    if (fbits) { return false; }
+
+    switch (opc) {
+        case INDEX_op_cvt_fp:
+            if (type == TCG_TYPE_F16 || other == TCG_TYPE_F16) {
+                return have_f16c && (type == TCG_TYPE_F32 || other == TCG_TYPE_F32);
+            }
+            break;
+        case INDEX_op_cvt_s_fp: return tcg_can_emit_fp_op(opc, type, other);
+        case INDEX_op_cvt_fp_s: return tcg_can_emit_fp_op(opc, type, other) && round < TCG_FP_ROUND_TIES_AWAY;
+        case INDEX_op_rint_fp:
+            if (tcg_fp_is_vector(type)) {
+                return tcg_can_emit_fp_op(opc, type, other) && round != TCG_FP_ROUND_TIES_AWAY;
+            }
+            break;
+        default: break;
+    }
+    if (!fp) { return false; }
+
+    switch (opc) {
+        case INDEX_op_cvt_s_i2f: return int_other;
+        case INDEX_op_cvt_f2i_s:
+            return int_other && (round == TCG_FP_ROUND_TO_ZERO || (have_sse41 && round < TCG_FP_ROUND_TIES_AWAY));
+        case INDEX_op_cvt_fp : return (other == TCG_TYPE_F32 || other == TCG_TYPE_F64) && other != type;
+        case INDEX_op_rint_fp: return have_sse41 && round != TCG_FP_ROUND_TIES_AWAY;
+        default              : return false;
+    }
+}
+
+/* ROUNDSS immediate: the mode, or bit 2 for MXCSR's; bit 3 suppresses inexact. */
+static int tcg_fp_round_imm(TCGArg round)
+{
+    switch (round) {
+        case TCG_FP_ROUND_NEAREST_EVEN : return 0 | 8;
+        case TCG_FP_ROUND_DOWN         : return 1 | 8;
+        case TCG_FP_ROUND_UP           : return 2 | 8;
+        case TCG_FP_ROUND_TO_ZERO      : return 3 | 8;
+        case TCG_FP_ROUND_CURRENT      : return 4 | 8;
+        case TCG_FP_ROUND_CURRENT_EXACT: return 4;
+        default                        : assert_not_reached();
+    }
+}
+
+static void tcg_out_fp_round(TCGContext* s, TCGType type, TCGReg r, TCGReg rm, int imm)
+{
+    tcg_out_sse_unary(s, type == TCG_TYPE_F32 ? OPC_ROUNDSS : OPC_ROUNDSD, r, rm);
+    tcg_out8(s, imm);
+}
+
+/* VEX 3-operand op with a 16-byte constant from the pool as the last operand. */
+/* A 128-bit pool constant of val in both halves as the rm operand. */
+static void tcg_out_vex_pool128(TCGContext* s, int opc, TCGReg r, TCGReg v, uint64_t val)
+{
+    tcg_out_vex_opc(s, opc, r, v, 0, 0);
+    tcg_out8(s, LOWREGMASK(r) << 3 | 5);
+    tcg_out32(s, 0);
+    new_pool_l2(s, R_386_PC32, s->code_ptr - 4, -4, val, val);
+}
+
+/* Lane bits of the MOVMSK result that belong to the value. */
+static uint32_t tcg_fp_lane_mask(TCGType type, unsigned vece)
+{
+    int lanes = type == TCG_TYPE_V128 ? 16 >> vece : type == TCG_TYPE_V64 ? 8 >> vece : 1;
+
+    /* PMOVMSKB gives two bits per halfword. */
+    if (vece == MO_16) { lanes *= 2; }
+    return (1u << lanes) - 1;
+}
+
+static void tcg_out_fpchk(TCGContext* s, TCGType type, unsigned vece, TCGReg r, TCGReg a, TCGReg b, TCGArg check)
+{
+    static const uint64_t abs_mask[] = {0, 0x7fff, 0x7fffffff, 0x7fffffffffffffffull};
+    static const uint64_t inf[]      = {0, 0x7c00, 0x7f800000, 0x7ff0000000000000ull};
+    static const uint64_t min_norm[] = {0, 0x0400, 0x00800000, 0x0010000000000000ull};
+    int                   gt, eq, msk;
+    uint64_t              limit;
+
+    if (type == TCG_TYPE_F16) { vece = MO_16; }
+    switch (vece) {
+        case MO_16: gt = OPC_PCMPGTW, eq = OPC_PCMPEQW, msk = OPC_PMOVMSKB; break;
+        case MO_32: gt = OPC_PCMPGTD, eq = OPC_PCMPEQD, msk = OPC_MOVMSKPS; break;
+        case MO_64: gt = OPC_PCMPGTQ, eq = OPC_PCMPEQQ, msk = OPC_MOVMSKPD; break;
+        default   : assert_not_reached();
+    }
+
+    switch (check) {
+        case TCG_FP_CHECK_UNORDERED_OR_EQ:
+            tcg_debug_assert(vece != MO_16);
+            tcg_out_vex_modrm(s, OPC_CMPS | (vece == MO_64 ? P_DATA16 : 0), TCG_TMP_VEC, a, b);
+            tcg_out8(s, 8); /* EQ_UQ */
+            break;
+        default:
+            /* On the magnitude's bits, so nothing is raised. */
+            tcg_out_vex_pool128(s, OPC_PAND, TCG_TMP_VEC, a, dup_const(vece, abs_mask[vece]));
+            switch (check) {
+                case TCG_FP_CHECK_NAN:
+                    tcg_out_vex_pool128(s, gt, TCG_TMP_VEC, TCG_TMP_VEC, dup_const(vece, inf[vece]));
+                    break;
+                case TCG_FP_CHECK_MIN_NORMAL:
+                    tcg_out_vex_pool128(s, eq, TCG_TMP_VEC, TCG_TMP_VEC, dup_const(vece, min_norm[vece]));
+                    break;
+                case TCG_FP_CHECK_I32_RANGE:
+                case TCG_FP_CHECK_I64_RANGE:
+                    tcg_debug_assert(vece != MO_16);
+                    /* 2^31 - 1 rounds up to 2^31 in single, and 2^63 is exact in both. */
+                    if (check == TCG_FP_CHECK_I64_RANGE) { limit = vece == MO_32 ? 0x5f000000 : 0x43e0000000000000ull; }
+                    else {
+                        limit = vece == MO_32 ? 0x4f000000 : 0x41dfffffffc00000ull;
+                    }
+                    tcg_out_vex_pool128(s, gt, TCG_TMP_VEC, TCG_TMP_VEC, dup_const(vece, limit - 1));
+                    break;
+                default: assert_not_reached();
+            }
+            break;
+    }
+    tcg_out_vex_modrm(s, msk, r, 0, TCG_TMP_VEC);
+    tgen_arithi(s, ARITH_AND, r, tcg_fp_lane_mask(type, vece), 0);
+}
+
+/* Narrowing writes the bottom half and zeroes the top, or with top merges above the old bottom. */
+static void tcg_out_fp_cvtn(TCGContext* s, unsigned vece, TCGReg d, TCGReg old, TCGReg n, bool top)
+{
+    TCGReg t = top ? TCG_TMP_VEC : d;
+
+    if (vece == MO_16) {
+        tcg_out_vex_modrm(s, OPC_VCVTPS2PH, n, 0, t);
+        tcg_out8(s, 4); /* MXCSR rounding */
+    }
+    else {
+        tcg_out_vex_modrm(s, OPC_CVTPD2PS, t, 0, n);
+    }
+    if (top) { tcg_out_vex_modrm(s, OPC_MOVLHPS, d, old, TCG_TMP_VEC); }
+}
+
+static void tcg_out_fp_cvtl(TCGContext* s, unsigned vece, TCGReg d, TCGReg n, bool top)
+{
+    if (top) {
+        tcg_out_vex_modrm(s, OPC_MOVHLPS, TCG_TMP_VEC, n, n);
+        n = TCG_TMP_VEC;
+    }
+    tcg_out_vex_modrm(s, vece == MO_16 ? OPC_VCVTPH2PS : OPC_CVTPS2PD, d, 0, n);
+}
+
+static void tcg_out_movi32_noflags(TCGContext* s, TCGReg r, uint32_t val)
+{
+    tcg_out_opc(s, OPC_MOVL_Iv + LOWREGMASK(r), 0, r, 0);
+    tcg_out32(s, val);
+}
+
+static void tcg_out_fp_op(TCGContext* s, TCGOpcode opc, TCGType type, unsigned vece, const TCGArg args[TCG_MAX_OP_ARGS],
+                          const int const_args[TCG_MAX_OP_ARGS])
+{
+    TCGReg a0 = args[0], a1 = args[1], a2 = args[2];
+    bool   vec = tcg_fp_is_vector(type);
+    int    pfx;
+
+    switch (opc) {
+        /* type is the integer type, a2 the fp one. */
+        case INDEX_op_cvt_f2i_s: {
+            int    rexw = type == TCG_TYPE_I64 ? P_REXW : 0;
+            TCGReg src  = a1;
+
+            if (args[3] != TCG_FP_ROUND_TO_ZERO) {
+                tcg_out_fp_round(s, (TCGType)a2, TCG_TMP_VEC, a1, tcg_fp_round_imm(args[3]) & ~8);
+                src = TCG_TMP_VEC;
+            }
+            tcg_out_sse_move(s, OPC_CVTTS2SI | tcg_fp_prefix((TCGType)a2) | rexw, a0, src);
+            return;
+        }
+        case INDEX_op_fpchk_fp: tcg_out_fpchk(s, type, vece, a0, a1, a2, args[3]); return;
+        case INDEX_op_cvtn_fp : tcg_out_fp_cvtn(s, vece, a0, a1, a2, args[3]); return;
+        case INDEX_op_cvtl_fp : tcg_out_fp_cvtl(s, vece, a0, a1, a2); return;
+        case INDEX_op_cvt_fp:
+            if (type == TCG_TYPE_F16) {
+                /* Only lane 0 converted: the others are zeroed so they raise nothing. */
+                tcg_out_vex_modrm(s, OPC_XORPS, TCG_TMP_VEC, TCG_TMP_VEC, TCG_TMP_VEC);
+                tcg_out_vex_modrm(s, (OPC_MOVS_VxWx | P_SIMDF3), TCG_TMP_VEC, TCG_TMP_VEC, a1);
+                tcg_out_vex_modrm(s, OPC_VCVTPS2PH, TCG_TMP_VEC, 0, a0);
+                tcg_out8(s, 4);
+                return;
+            }
+            if ((TCGType)a2 == TCG_TYPE_F16) {
+                tcg_out_vex_modrm(s, OPC_PXOR, TCG_TMP_VEC, TCG_TMP_VEC, TCG_TMP_VEC);
+                tcg_out_vex_modrm(s, OPC_PBLENDW, TCG_TMP_VEC, TCG_TMP_VEC, a1);
+                tcg_out8(s, 1);
+                tcg_out_vex_modrm(s, OPC_VCVTPH2PS, a0, 0, TCG_TMP_VEC);
+                return;
+            }
+            break;
+        default: break;
+    }
+
+    pfx = tcg_fp_prefix_vece(type, vece);
+    if (vec) {
+        switch (opc) {
+            case INDEX_op_sqrt_fp: tcg_out_vex_modrm(s, OPC_SQRTS | pfx, a0, 0, a1); return;
+            case INDEX_op_rint_fp:
+                tcg_out_vex_modrm(s, vece == MO_64 ? OPC_ROUNDPD : OPC_ROUNDPS, a0, 0, a1);
+                tcg_out8(s, tcg_fp_round_imm(args[2]));
+                return;
+            case INDEX_op_cvt_s_fp: tcg_out_vex_modrm(s, OPC_CVTDQ2PS, a0, 0, a1); return;
+            case INDEX_op_cvt_fp_s:
+                if (args[2] != TCG_FP_ROUND_TO_ZERO) {
+                    tcg_out_vex_modrm(s, OPC_ROUNDPS, TCG_TMP_VEC, 0, a1);
+                    tcg_out8(s, tcg_fp_round_imm(args[2]) & ~8);
+                    a1 = TCG_TMP_VEC;
+                }
+                tcg_out_vex_modrm(s, OPC_CVTTPS2DQ, a0, 0, a1);
+                return;
+            case INDEX_op_addp_fp:
+                if (type == TCG_TYPE_V64) {
+                    /* [a0+a1, 0, b0+b1, 0], then lanes 0 and 2 moved down over zeros. */
+                    tcg_out_vex_modrm(s, OPC_HADDPS, TCG_TMP_VEC, a1, a2);
+                    tcg_out_vex_modrm(s, OPC_SHUFPS, a0, TCG_TMP_VEC, TCG_TMP_VEC);
+                    tcg_out8(s, 0xd8);
+                }
+                else {
+                    tcg_out_vex_modrm(s, vece == MO_64 ? OPC_HADDPD : OPC_HADDPS, a0, a1, a2);
+                }
+                return;
+            default: break;
+        }
+    }
+
+    switch (opc) {
+        case INDEX_op_fma_fp:
+        case INDEX_op_fms_fp: {
+            bool sub = opc == INDEX_op_fms_fp;
+            int  op  = vec ? (sub ? OPC_VFNMADD231P : OPC_VFMADD231P) : (sub ? OPC_VFNMADD231S : OPC_VFMADD231S);
+            bool dbl = vec ? vece == MO_64 : type == TCG_TYPE_F64;
+
+            /* a0 is tied to the addend a1. */
+            tcg_out_vex_modrm(s, op | (dbl ? P_VEXW : 0), a0, a2, args[3]);
+            return;
+        }
+        default: break;
+    }
+
+    switch (opc) {
+        case INDEX_op_add_fp: tcg_out_sse_binary(s, OPC_ADDS | pfx, a0, a1, a2); break;
+        case INDEX_op_sub_fp: tcg_out_sse_binary(s, OPC_SUBS | pfx, a0, a1, a2); break;
+        case INDEX_op_mul_fp: tcg_out_sse_binary(s, OPC_MULS | pfx, a0, a1, a2); break;
+        case INDEX_op_div_fp: tcg_out_sse_binary(s, OPC_DIVS | pfx, a0, a1, a2); break;
+        /* Unordered and equal inputs are left to the caller. */
+        case INDEX_op_min_fp   :
+        case INDEX_op_minnum_fp: tcg_out_sse_binary(s, OPC_MINS | pfx, a0, a1, a2); break;
+        case INDEX_op_max_fp   :
+        case INDEX_op_maxnum_fp: tcg_out_sse_binary(s, OPC_MAXS | pfx, a0, a1, a2); break;
+        case INDEX_op_sqrt_fp  : tcg_out_sse_unary(s, OPC_SQRTS | pfx, a0, a1); break;
+        case INDEX_op_rint_fp  : tcg_out_fp_round(s, type, a0, a1, tcg_fp_round_imm(a2)); break;
+        case INDEX_op_cvt_fp   : tcg_out_sse_unary(s, OPC_CVTS2S | tcg_fp_prefix((TCGType)a2), a0, a1); break;
+
+        case INDEX_op_neg_fp:
+        case INDEX_op_abs_fp: {
+            bool    neg  = opc == INDEX_op_neg_fp;
+            bool    dbl  = vec ? vece == MO_64 : type == TCG_TYPE_F64;
+            int64_t sign = dbl ? INT64_MIN : INT32_MIN & 0xffffffffu;
+
+            if (vec) {
+                tcg_out_dupi_vec(s, type, dbl ? MO_64 : MO_32, TCG_TMP_VEC,
+                                 dup_const(dbl ? MO_64 : MO_32, neg ? sign : ~sign));
+            }
+            else {
+                tcg_out_fp_movi(s, TCG_TMP_VEC, neg ? sign : ~sign);
+            }
+            if (!have_avx1 && a0 != a1) { tcg_out_sse_move(s, OPC_MOVAPS, a0, a1); }
+            tcg_out_sse_binary(s, neg ? OPC_XORPS : OPC_ANDPS, a0, have_avx1 ? a1 : a0, TCG_TMP_VEC);
+            break;
+        }
+
+        case INDEX_op_cmp_fp: {
+            TCGReg x = a1, y = a2;
+            int    imm;
+
+            switch (args[3]) {
+                case TCG_COND_EQ: imm = 0; break;
+                case TCG_COND_LT: imm = 1; break;
+                case TCG_COND_LE: imm = 2; break;
+                case TCG_COND_GT: imm = 1, x = a2, y = a1; break;
+                case TCG_COND_GE: imm = 2, x = a2, y = a1; break;
+                default         : assert_not_reached();
+            }
+            if (have_avx1) { tcg_out_vex_modrm(s, OPC_CMPS | pfx, a0, x, y); }
+            else {
+                tcg_out_sse_move(s, OPC_MOVAPS, TCG_TMP_VEC, x);
+                tcg_out_modrm(s, OPC_CMPS | pfx, TCG_TMP_VEC, y);
+            }
+            tcg_out8(s, imm);
+            if (!have_avx1) { tcg_out_sse_move(s, OPC_MOVAPS, a0, TCG_TMP_VEC); }
+            break;
+        }
+
+        case INDEX_op_fcmp_fp: {
+            /* Unordered sets ZF, PF and CF, less CF, equal ZF. */
+            TCGLabel* done = gen_new_label();
+            int       op   = (args[3] ? OPC_COMIS : OPC_UCOMIS) | (type == TCG_TYPE_F64 ? P_DATA16 : 0);
+
+            tcg_out_sse_move(s, op, a1, a2);
+            tcg_out_movi32_noflags(s, a0, 0x30000000);
+            tcg_out_jxx(s, JCC_JP, done, true);
+            tcg_out_movi32_noflags(s, a0, 0x80000000);
+            tcg_out_jxx(s, JCC_JB, done, true);
+            tcg_out_movi32_noflags(s, a0, 0x60000000);
+            tcg_out_jxx(s, JCC_JE, done, true);
+            tcg_out_movi32_noflags(s, a0, 0x20000000);
+            tcg_out_label(s, done);
+            break;
+        }
+
+        case INDEX_op_cvt_s_i2f:
+            tcg_out_sse_binary(s, OPC_CVTSI2S | pfx | ((TCGType)a2 == TCG_TYPE_I64 ? P_REXW : 0), a0, a0, a1);
+            break;
+
+        default: assert_not_reached();
+    }
+}
+#endif /* TCG_TARGET_HAS_fp */
+
+static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
+                           unsigned vecl, unsigned vece,
+                           const TCGArg args[TCG_MAX_OP_ARGS],
+                           const int const_args[TCG_MAX_OP_ARGS])
+{
+    static int const add_insn[4] = {
+        OPC_PADDB, OPC_PADDW, OPC_PADDD, OPC_PADDQ
+    };
+    static int const ssadd_insn[4] = {
+        OPC_PADDSB, OPC_PADDSW, OPC_UD2, OPC_UD2
+    };
+    static int const usadd_insn[4] = {
+        OPC_PADDUB, OPC_PADDUW, OPC_UD2, OPC_UD2
+    };
+    static int const sub_insn[4] = {
+        OPC_PSUBB, OPC_PSUBW, OPC_PSUBD, OPC_PSUBQ
+    };
+    static int const sssub_insn[4] = {
+        OPC_PSUBSB, OPC_PSUBSW, OPC_UD2, OPC_UD2
+    };
+    static int const ussub_insn[4] = {
+        OPC_PSUBUB, OPC_PSUBUW, OPC_UD2, OPC_UD2
+    };
+    static int const mul_insn[4] = {
+        OPC_UD2, OPC_PMULLW, OPC_PMULLD, OPC_VPMULLQ
+    };
+    static int const shift_imm_insn[4] = {
+        OPC_UD2, OPC_PSHIFTW_Ib, OPC_PSHIFTD_Ib, OPC_PSHIFTQ_Ib
+    };
+    static int const punpckl_insn[4] = {
+        OPC_PUNPCKLBW, OPC_PUNPCKLWD, OPC_PUNPCKLDQ, OPC_PUNPCKLQDQ
+    };
+    static int const punpckh_insn[4] = {
+        OPC_PUNPCKHBW, OPC_PUNPCKHWD, OPC_PUNPCKHDQ, OPC_PUNPCKHQDQ
+    };
+    static int const packss_insn[4] = {
+        OPC_PACKSSWB, OPC_PACKSSDW, OPC_UD2, OPC_UD2
+    };
+    static int const packus_insn[4] = {
+        OPC_PACKUSWB, OPC_PACKUSDW, OPC_UD2, OPC_UD2
+    };
+    static int const smin_insn[4] = {
+        OPC_PMINSB, OPC_PMINSW, OPC_PMINSD, OPC_VPMINSQ
+    };
+    static int const smax_insn[4] = {
+        OPC_PMAXSB, OPC_PMAXSW, OPC_PMAXSD, OPC_VPMAXSQ
+    };
+    static int const rotlv_insn[4] = {
+        OPC_UD2, OPC_UD2, OPC_VPROLVD, OPC_VPROLVQ
+    };
+    static int const rotrv_insn[4] = {
+        OPC_UD2, OPC_UD2, OPC_VPRORVD, OPC_VPRORVQ
+    };
+    static int const shlv_insn[4] = {
+        OPC_UD2, OPC_VPSLLVW, OPC_VPSLLVD, OPC_VPSLLVQ
+    };
+    static int const shrv_insn[4] = {
+        OPC_UD2, OPC_VPSRLVW, OPC_VPSRLVD, OPC_VPSRLVQ
+    };
+    static int const sarv_insn[4] = {
+        OPC_UD2, OPC_VPSRAVW, OPC_VPSRAVD, OPC_VPSRAVQ
+    };
+    static int const shls_insn[4] = {
+        OPC_UD2, OPC_PSLLW, OPC_PSLLD, OPC_PSLLQ
+    };
+    static int const shrs_insn[4] = {
+        OPC_UD2, OPC_PSRLW, OPC_PSRLD, OPC_PSRLQ
+    };
+    static int const sars_insn[4] = {
+        OPC_UD2, OPC_PSRAW, OPC_PSRAD, OPC_VPSRAQ
+    };
+    static int const vpshldi_insn[4] = {
+        OPC_UD2, OPC_VPSHLDW, OPC_VPSHLDD, OPC_VPSHLDQ
+    };
+    static int const vpshldv_insn[4] = {
+        OPC_UD2, OPC_VPSHLDVW, OPC_VPSHLDVD, OPC_VPSHLDVQ
+    };
+    static int const vpshrdv_insn[4] = {
+        OPC_UD2, OPC_VPSHRDVW, OPC_VPSHRDVD, OPC_VPSHRDVQ
+    };
+    static int const abs_insn[4] = {
+        OPC_PABSB, OPC_PABSW, OPC_PABSD, OPC_VPABSQ
+    };
+
+    TCGType type = vecl + TCG_TYPE_V64;
+    int insn, sub;
+    TCGArg a0, a1, a2, a3;
+
+    a0 = args[0];
+    a1 = args[1];
+    a2 = args[2];
+
+    switch (opc) {
+    case INDEX_op_add_vec:
+        insn = add_insn[vece];
+        goto gen_simd;
+    case INDEX_op_ssadd_vec:
+        insn = ssadd_insn[vece];
+        goto gen_simd;
+    case INDEX_op_usadd_vec:
+        insn = usadd_insn[vece];
+        goto gen_simd;
+    case INDEX_op_sub_vec:
+        insn = sub_insn[vece];
+        goto gen_simd;
+    case INDEX_op_sssub_vec:
+        insn = sssub_insn[vece];
+        goto gen_simd;
+    case INDEX_op_ussub_vec:
+        insn = ussub_insn[vece];
+        goto gen_simd;
+    case INDEX_op_mul_vec:
+        insn = mul_insn[vece];
+        goto gen_simd;
+    case INDEX_op_and_vec:
+        insn = OPC_PAND;
+        goto gen_simd;
+    case INDEX_op_or_vec:
+        insn = OPC_POR;
+        goto gen_simd;
+    case INDEX_op_xor_vec:
+        insn = OPC_PXOR;
+        goto gen_simd;
+    case INDEX_op_smin_vec:
+        insn = smin_insn[vece];
+        goto gen_simd;
+    case INDEX_op_umin_vec:
+        insn = umin_insn[vece];
+        goto gen_simd;
+    case INDEX_op_smax_vec:
+        insn = smax_insn[vece];
+        goto gen_simd;
+    case INDEX_op_umax_vec:
+        insn = umax_insn[vece];
+        goto gen_simd;
+    case INDEX_op_shlv_vec:
+        insn = shlv_insn[vece];
+        goto gen_simd;
+    case INDEX_op_shrv_vec:
+        insn = shrv_insn[vece];
+        goto gen_simd;
+    case INDEX_op_sarv_vec:
+        insn = sarv_insn[vece];
+        goto gen_simd;
+    case INDEX_op_rotlv_vec:
+        insn = rotlv_insn[vece];
+        goto gen_simd;
+    case INDEX_op_rotrv_vec:
+        insn = rotrv_insn[vece];
+        goto gen_simd;
+    case INDEX_op_shls_vec:
+        insn = shls_insn[vece];
+        goto gen_simd;
+    case INDEX_op_shrs_vec:
+        insn = shrs_insn[vece];
+        goto gen_simd;
+    case INDEX_op_sars_vec:
+        insn = sars_insn[vece];
+        goto gen_simd;
+    case INDEX_op_x86_pshufb_vec:
+        insn = OPC_PSHUFB;
+        goto gen_simd;
+    case INDEX_op_x86_punpckl_vec:
+        insn = punpckl_insn[vece];
+        goto gen_simd;
+    case INDEX_op_x86_punpckh_vec:
+        insn = punpckh_insn[vece];
+        goto gen_simd;
+    case INDEX_op_x86_packss_vec:
+        insn = packss_insn[vece];
+        goto gen_simd;
+    case INDEX_op_x86_packus_vec:
+        insn = packus_insn[vece];
+        goto gen_simd;
+    case INDEX_op_x86_vpshldv_vec:
+        insn = vpshldv_insn[vece];
+        a1 = a2;
+        a2 = args[3];
+        goto gen_simd;
+    case INDEX_op_x86_vpshrdv_vec:
+        insn = vpshrdv_insn[vece];
+        a1 = a2;
+        a2 = args[3];
+        goto gen_simd;
+#if TCG_TARGET_REG_BITS == 32
+    case INDEX_op_dup2_vec:
+        /* First merge the two 32-bit inputs to a single 64-bit element. */
+        tcg_out_vex_modrm(s, OPC_PUNPCKLDQ, a0, a1, a2);
+        /* Then replicate the 64-bit elements across the rest of the vector. */
+        if (type != TCG_TYPE_V64) {
+            tcg_out_dup_vec(s, type, MO_64, a0, a0);
+        }
+        break;
+#endif
+    case INDEX_op_abs_vec:
+        insn = abs_insn[vece];
+        a2 = a1;
+        a1 = 0;
+        goto gen_simd;
+    gen_simd:
+        tcg_debug_assert(insn != OPC_UD2);
+        tcg_out_vex_modrm_type(s, insn, a0, a1, a2, type);
+        break;
+
+    case INDEX_op_cmp_vec:
+        tcg_out_cmp_vec(s, type, vece, a0, a1, a2, args[3]);
+        break;
+
+    case INDEX_op_cmpsel_vec:
+        tcg_out_cmpsel_vec(s, type, vece, a0, a1, a2,
+                           args[3], args[4], args[5]);
+        break;
+
+    case INDEX_op_andc_vec:
+        insn = OPC_PANDN;
+        tcg_out_vex_modrm_type(s, insn, a0, a2, a1, type);
+        break;
+
+    case INDEX_op_shli_vec:
+        insn = shift_imm_insn[vece];
+        sub = 6;
+        goto gen_shift;
+    case INDEX_op_shri_vec:
+        insn = shift_imm_insn[vece];
+        sub = 2;
+        goto gen_shift;
+    case INDEX_op_sari_vec:
+        if (vece == MO_64) {
+            insn = OPC_PSHIFTD_Ib | P_VEXW | P_EVEX;
+        } else {
+            insn = shift_imm_insn[vece];
+        }
+        sub = 4;
+        goto gen_shift;
+    case INDEX_op_rotli_vec:
+        insn = OPC_PSHIFTD_Ib | P_EVEX;  /* VPROL[DQ] */
+        if (vece == MO_64) {
+            insn |= P_VEXW;
+        }
+        sub = 1;
+        goto gen_shift;
+    gen_shift:
+        tcg_debug_assert(vece != MO_8);
+        tcg_out_vex_modrm_type(s, insn, sub, a0, a1, type);
+        tcg_out8(s, a2);
+        break;
+
+    case INDEX_op_ld_vec:
+        tcg_out_ld(s, type, a0, a1, a2);
+        break;
+    case INDEX_op_st_vec:
+        tcg_out_st(s, type, a0, a1, a2);
+        break;
+    case INDEX_op_dupm_vec:
+        tcg_out_dupm_vec(s, type, vece, a0, a1, a2);
+        break;
+
+    case INDEX_op_x86_palignr_vec:
+        insn = OPC_PALIGNR;
+        sub = args[3];
+        goto gen_simd_imm8;
+    case INDEX_op_x86_shufps_vec:
+        insn = OPC_SHUFPS;
+        sub = args[3];
+        goto gen_simd_imm8;
+    case INDEX_op_x86_blend_vec:
+#ifdef SINAPIS_X64_NEON
+        if (args[3] == SINAPIS_BLEND_AVG) {
+            tcg_debug_assert(vece <= MO_16);
+            insn = vece == MO_8 ? OPC_PAVGB : OPC_PAVGW;
+            goto gen_simd;
+        }
+#endif
+        if (vece == MO_16) {
+            insn = OPC_PBLENDW;
+        } else if (vece == MO_32) {
+            insn = (have_avx2 ? OPC_VPBLENDD : OPC_BLENDPS);
+        } else {
+            g_assert_not_reached();
+        }
+        sub = args[3];
+        goto gen_simd_imm8;
+    case INDEX_op_x86_vperm2i128_vec:
+        insn = OPC_VPERM2I128;
+        sub = args[3];
+        goto gen_simd_imm8;
+    case INDEX_op_x86_vpshldi_vec:
+        insn = vpshldi_insn[vece];
+        sub = args[3];
+        goto gen_simd_imm8;
+    case INDEX_op_x86_vgf2p8affineqb_vec:
+        insn = OPC_VGF2P8AFFINEQB;
+        sub = args[3];
+        goto gen_simd_imm8;
+
+    case INDEX_op_not_vec:
+        insn = OPC_VPTERNLOGQ;
+        a2 = a1;
+        sub = 0x33; /* !B */
+        goto gen_simd_imm8;
+    case INDEX_op_nor_vec:
+        insn = OPC_VPTERNLOGQ;
+        sub = 0x11; /* norCB */
+        goto gen_simd_imm8;
+    case INDEX_op_nand_vec:
+        insn = OPC_VPTERNLOGQ;
+        sub = 0x77; /* nandCB */
+        goto gen_simd_imm8;
+    case INDEX_op_eqv_vec:
+        insn = OPC_VPTERNLOGQ;
+        sub = 0x99; /* xnorCB */
+        goto gen_simd_imm8;
+    case INDEX_op_orc_vec:
+        insn = OPC_VPTERNLOGQ;
+        sub = 0xdd; /* orB!C */
+        goto gen_simd_imm8;
+
+    case INDEX_op_bitsel_vec:
+        insn = OPC_VPTERNLOGQ;
+        a3 = args[3];
+        if (a0 == a1) {
+            a1 = a2;
+            a2 = a3;
+            sub = 0xca; /* A?B:C */
+        } else if (a0 == a2) {
+            a2 = a3;
+            sub = 0xe2; /* B?A:C */
+        } else {
+            tcg_out_mov(s, type, a0, a3);
+            sub = 0xb8; /* B?C:A */
+        }
+        goto gen_simd_imm8;
+
+    gen_simd_imm8:
+        tcg_debug_assert(insn != OPC_UD2);
+        tcg_out_vex_modrm_type(s, insn, a0, a1, a2, type);
+        tcg_out8(s, sub);
+        break;
+
+    case INDEX_op_x86_psrldq_vec:
+        tcg_out_vex_modrm(s, OPC_GRP14, 3, a0, a1);
+        tcg_out8(s, a2);
+        break;
+
+    case INDEX_op_mov_vec:  /* Always emitted via tcg_out_mov.  */
+    case INDEX_op_dup_vec:  /* Always emitted via tcg_out_dup_vec.  */
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static TCGConstraintSetIndex
+tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
+{
+    switch (op) {
+        case INDEX_op_add_fp   :
+        case INDEX_op_sub_fp   :
+        case INDEX_op_mul_fp   :
+        case INDEX_op_div_fp   :
+        case INDEX_op_min_fp   :
+        case INDEX_op_max_fp   :
+        case INDEX_op_minnum_fp:
+        case INDEX_op_maxnum_fp: return have_avx1 ? C_O1_I2(x, x, x) : C_O1_I2(x, 0, x);
+        case INDEX_op_sqrt_fp  :
+        case INDEX_op_rint_fp  :
+        case INDEX_op_cvt_fp   :
+        case INDEX_op_neg_fp   :
+        case INDEX_op_abs_fp   : return C_O1_I1(x, x);
+        case INDEX_op_cmp_fp   :
+        case INDEX_op_addp_fp  : return C_O1_I2(x, x, x);
+        case INDEX_op_fcmp_fp  :
+        case INDEX_op_fpchk_fp : return C_O1_I2(r, x, x);
+        case INDEX_op_fma_fp   :
+        case INDEX_op_fms_fp   : return C_O1_I3(x, 0, x, x);
+        case INDEX_op_cvt_s_fp :
+        case INDEX_op_cvt_fp_s :
+        case INDEX_op_cvtl_fp  : return C_O1_I1(x, x);
+        case INDEX_op_cvtn_fp  : return C_O1_I2(x, 0, x);
+        case INDEX_op_cvt_s_i2f: return C_O1_I1(x, r);
+        case INDEX_op_cvt_f2i_s: return C_O1_I1(r, x);
+
+    case INDEX_op_ld_vec:
+    case INDEX_op_dupm_vec:
+        return C_O1_I1(x, r);
+
+    case INDEX_op_st_vec:
+        return C_O0_I2(x, r);
+
+    case INDEX_op_add_vec:
+    case INDEX_op_sub_vec:
+    case INDEX_op_mul_vec:
+    case INDEX_op_and_vec:
+    case INDEX_op_or_vec:
+    case INDEX_op_xor_vec:
+    case INDEX_op_andc_vec:
+    case INDEX_op_orc_vec:
+    case INDEX_op_nand_vec:
+    case INDEX_op_nor_vec:
+    case INDEX_op_eqv_vec:
+    case INDEX_op_ssadd_vec:
+    case INDEX_op_usadd_vec:
+    case INDEX_op_sssub_vec:
+    case INDEX_op_ussub_vec:
+    case INDEX_op_smin_vec:
+    case INDEX_op_umin_vec:
+    case INDEX_op_smax_vec:
+    case INDEX_op_umax_vec:
+    case INDEX_op_shlv_vec:
+    case INDEX_op_shrv_vec:
+    case INDEX_op_sarv_vec:
+    case INDEX_op_rotlv_vec:
+    case INDEX_op_rotrv_vec:
+    case INDEX_op_shls_vec:
+    case INDEX_op_shrs_vec:
+    case INDEX_op_sars_vec:
+    case INDEX_op_cmp_vec:
+    case INDEX_op_x86_shufps_vec:
+    case INDEX_op_x86_pshufb_vec:
+    case INDEX_op_x86_palignr_vec:
+    case INDEX_op_x86_blend_vec:
+    case INDEX_op_x86_packss_vec:
+    case INDEX_op_x86_packus_vec:
+    case INDEX_op_x86_vperm2i128_vec:
+    case INDEX_op_x86_punpckl_vec:
+    case INDEX_op_x86_punpckh_vec:
+    case INDEX_op_x86_vpshldi_vec:
+    case INDEX_op_x86_vgf2p8affineqb_vec:
+#if TCG_TARGET_REG_BITS == 32
+    case INDEX_op_dup2_vec:
+#endif
+        return C_O1_I2(x, x, x);
+
+    case INDEX_op_abs_vec:
+    case INDEX_op_dup_vec:
+    case INDEX_op_not_vec:
+    case INDEX_op_shli_vec:
+    case INDEX_op_shri_vec:
+    case INDEX_op_sari_vec:
+    case INDEX_op_rotli_vec:
+    case INDEX_op_x86_psrldq_vec:
+        return C_O1_I1(x, x);
+
+    case INDEX_op_x86_vpshldv_vec:
+    case INDEX_op_x86_vpshrdv_vec:
+        return C_O1_I3(x, 0, x, x);
+
+    case INDEX_op_bitsel_vec:
+        return C_O1_I3(x, x, x, x);
+    case INDEX_op_cmpsel_vec:
+        return C_O1_I4(x, x, x, xO, x);
+
+    default:
+        return C_NotImplemented;
+    }
+}
+
+int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
+{
+    switch (opc) {
+    case INDEX_op_add_vec:
+    case INDEX_op_sub_vec:
+    case INDEX_op_and_vec:
+    case INDEX_op_or_vec:
+    case INDEX_op_xor_vec:
+    case INDEX_op_andc_vec:
+    case INDEX_op_orc_vec:
+    case INDEX_op_nand_vec:
+    case INDEX_op_nor_vec:
+    case INDEX_op_eqv_vec:
+    case INDEX_op_not_vec:
+    case INDEX_op_bitsel_vec:
+        return 1;
+    case INDEX_op_cmp_vec:
+    case INDEX_op_cmpsel_vec:
+        return -1;
+
+    case INDEX_op_rotli_vec:
+        return have_avx512vl && vece >= MO_32 ? 1 : -1;
+
+    case INDEX_op_shli_vec:
+    case INDEX_op_shri_vec:
+        /* We must expand the operation for MO_8.  */
+        return vece == MO_8 ? -1 : 1;
+
+    case INDEX_op_sari_vec:
+        switch (vece) {
+        case MO_8:
+            return -1;
+        case MO_16:
+        case MO_32:
+            return 1;
+        case MO_64:
+            if (have_avx512vl) {
+                return 1;
+            }
+            /*
+             * We can emulate this for MO_64, but it does not pay off
+             * unless we're producing at least 4 values.
+             */
+            return type >= TCG_TYPE_V256 ? -1 : 0;
+        }
+        return 0;
+
+    case INDEX_op_shls_vec:
+    case INDEX_op_shrs_vec:
+        return vece >= MO_16;
+    case INDEX_op_sars_vec:
+        switch (vece) {
+        case MO_16:
+        case MO_32:
+            return 1;
+        case MO_64:
+            return have_avx512vl;
+        }
+        return 0;
+    case INDEX_op_rotls_vec:
+        return vece >= MO_16 ? -1 : 0;
+
+    case INDEX_op_shlv_vec:
+    case INDEX_op_shrv_vec:
+        switch (vece) {
+        case MO_16:
+            return have_avx512bw;
+        case MO_32:
+        case MO_64:
+            return have_avx2;
+        }
+        return 0;
+    case INDEX_op_sarv_vec:
+        switch (vece) {
+        case MO_16:
+            return have_avx512bw;
+        case MO_32:
+            return have_avx2;
+        case MO_64:
+            return have_avx512vl;
+        }
+        return 0;
+    case INDEX_op_rotlv_vec:
+    case INDEX_op_rotrv_vec:
+        switch (vece) {
+        case MO_16:
+            return have_avx512vbmi2 ? -1 : 0;
+        case MO_32:
+        case MO_64:
+            return have_avx512vl ? 1 : have_avx2 ? -1 : 0;
+        }
+        return 0;
+
+    case INDEX_op_mul_vec:
+        switch (vece) {
+        case MO_8:
+            return -1;
+        case MO_64:
+            return have_avx512dq;
+        }
+        return 1;
+
+    case INDEX_op_ssadd_vec:
+    case INDEX_op_usadd_vec:
+    case INDEX_op_sssub_vec:
+    case INDEX_op_ussub_vec:
+        return vece <= MO_16;
+    case INDEX_op_smin_vec:
+    case INDEX_op_smax_vec:
+    case INDEX_op_umin_vec:
+    case INDEX_op_umax_vec:
+    case INDEX_op_abs_vec:
+        return vece <= MO_32 || have_avx512vl;
+
+    default:
+        return 0;
+    }
+}
+
+static void gen_vgf2p8affineqb0(TCGType type, TCGv_vec v0,
+                                TCGv_vec v1, uint64_t matrix)
+{
+    vec_gen_4(INDEX_op_x86_vgf2p8affineqb_vec, type, MO_8,
+              tcgv_vec_arg(v0), tcgv_vec_arg(v1),
+              tcgv_vec_arg(tcg_constant_vec(type, MO_64, matrix)), 0);
+}
+
+static void expand_vec_shi(TCGType type, unsigned vece, bool right,
+                           TCGv_vec v0, TCGv_vec v1, TCGArg imm)
+{
+    static const uint64_t gf2_shi[2][8] = {
+        /* left shift */
+        { 0,
+          0x0001020408102040ull,
+          0x0000010204081020ull,
+          0x0000000102040810ull,
+          0x0000000001020408ull,
+          0x0000000000010204ull,
+          0x0000000000000102ull,
+          0x0000000000000001ull },
+        /* right shift */
+        { 0,
+          0x0204081020408000ull,
+          0x0408102040800000ull,
+          0x0810204080000000ull,
+          0x1020408000000000ull,
+          0x2040800000000000ull,
+          0x4080000000000000ull,
+          0x8000000000000000ull }
+    };
+    uint8_t mask;
+
+    tcg_debug_assert(vece == MO_8);
+
+    if (cpuinfo & CPUINFO_GFNI) {
+        gen_vgf2p8affineqb0(type, v0, v1, gf2_shi[right][imm]);
+        return;
+    }
+
+    if (right) {
+        mask = 0xff >> imm;
+        tcg_gen_shri_vec(MO_16, v0, v1, imm);
+    } else {
+        mask = 0xff << imm;
+        tcg_gen_shli_vec(MO_16, v0, v1, imm);
+    }
+    tcg_gen_and_vec(MO_8, v0, v0, tcg_constant_vec(type, MO_8, mask));
+}
+
+static void expand_vec_sari(TCGType type, unsigned vece,
+                            TCGv_vec v0, TCGv_vec v1, TCGArg imm)
+{
+    static const uint64_t gf2_sar[8] = {
+        0,
+        0x0204081020408080ull,
+        0x0408102040808080ull,
+        0x0810204080808080ull,
+        0x1020408080808080ull,
+        0x2040808080808080ull,
+        0x4080808080808080ull,
+        0x8080808080808080ull,
+    };
+    TCGv_vec t1, t2;
+
+    if (imm >= (8 << vece) - 1) {
+        tcg_gen_cmp_vec(TCG_COND_LT, vece, v0, v1,
+                        tcg_constant_vec(type, MO_64, 0));
+        return;
+    }
+
+    switch (vece) {
+    case MO_8:
+        if (cpuinfo & CPUINFO_GFNI) {
+            gen_vgf2p8affineqb0(type, v0, v1, gf2_sar[imm]);
+            break;
+        }
+
+        /* Unpack to 16-bit, shift, and repack.  */
+        t1 = tcg_temp_new_vec(type);
+        t2 = tcg_temp_new_vec(type);
+        vec_gen_3(INDEX_op_x86_punpckl_vec, type, MO_8,
+                  tcgv_vec_arg(t1), tcgv_vec_arg(v1), tcgv_vec_arg(v1));
+        vec_gen_3(INDEX_op_x86_punpckh_vec, type, MO_8,
+                  tcgv_vec_arg(t2), tcgv_vec_arg(v1), tcgv_vec_arg(v1));
+        tcg_gen_sari_vec(MO_16, t1, t1, imm + 8);
+        tcg_gen_sari_vec(MO_16, t2, t2, imm + 8);
+        vec_gen_3(INDEX_op_x86_packss_vec, type, MO_8,
+                  tcgv_vec_arg(v0), tcgv_vec_arg(t1), tcgv_vec_arg(t2));
+        tcg_temp_free_vec(t1);
+        tcg_temp_free_vec(t2);
+        break;
+
+    case MO_64:
+        t1 = tcg_temp_new_vec(type);
+        if (imm <= 32) {
+            /*
+             * We can emulate a small sign extend by performing an arithmetic
+             * 32-bit shift and overwriting the high half of a 64-bit logical
+             * shift.  Note that the ISA says shift of 32 is valid, but TCG
+             * does not, so we have to bound the smaller shift -- we get the
+             * same result in the high half either way.
+             */
+            tcg_gen_sari_vec(MO_32, t1, v1, MIN(imm, 31));
+            tcg_gen_shri_vec(MO_64, v0, v1, imm);
+            vec_gen_4(INDEX_op_x86_blend_vec, type, MO_32,
+                      tcgv_vec_arg(v0), tcgv_vec_arg(v0),
+                      tcgv_vec_arg(t1), 0xaa);
+        } else {
+            /* Otherwise we will need to use a compare vs 0 to produce
+             * the sign-extend, shift and merge.
+             */
+            tcg_gen_cmp_vec(TCG_COND_LT, MO_64, t1, v1,
+                            tcg_constant_vec(type, MO_64, 0));
+            tcg_gen_shri_vec(MO_64, v0, v1, imm);
+            tcg_gen_shli_vec(MO_64, t1, t1, 64 - imm);
+            tcg_gen_or_vec(MO_64, v0, v0, t1);
+        }
+        tcg_temp_free_vec(t1);
+        break;
+
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static void expand_vec_rotli(TCGType type, unsigned vece,
+                             TCGv_vec v0, TCGv_vec v1, TCGArg imm)
+{
+    static const uint64_t gf2_rol[8] = {
+        0,
+        0x8001020408102040ull,
+        0x4080010204081020ull,
+        0x2040800102040810ull,
+        0x1020408001020408ull,
+        0x0810204080010204ull,
+        0x0408102040800102ull,
+        0x0204081020408001ull,
+    };
+    TCGv_vec t;
+
+    if (vece == MO_8) {
+        if (cpuinfo & CPUINFO_GFNI) {
+            gen_vgf2p8affineqb0(type, v0, v1, gf2_rol[imm]);
+            return;
+        }
+    } else {
+        if (have_avx512vbmi2) {
+            vec_gen_4(INDEX_op_x86_vpshldi_vec, type, vece,
+                      tcgv_vec_arg(v0), tcgv_vec_arg(v1),
+                      tcgv_vec_arg(v1), imm);
+            return;
+        }
+    }
+
+    t = tcg_temp_new_vec(type);
+    tcg_gen_shli_vec(vece, t, v1, imm);
+    tcg_gen_shri_vec(vece, v0, v1, (8 << vece) - imm);
+    tcg_gen_or_vec(vece, v0, v0, t);
+    tcg_temp_free_vec(t);
+}
+
+static void expand_vec_rotv(TCGType type, unsigned vece, TCGv_vec v0,
+                            TCGv_vec v1, TCGv_vec sh, bool right)
+{
+    TCGv_vec t;
+
+    if (have_avx512vbmi2) {
+        vec_gen_4(right ? INDEX_op_x86_vpshrdv_vec : INDEX_op_x86_vpshldv_vec,
+                  type, vece, tcgv_vec_arg(v0), tcgv_vec_arg(v1),
+                  tcgv_vec_arg(v1), tcgv_vec_arg(sh));
+        return;
+    }
+
+    t = tcg_temp_new_vec(type);
+    tcg_gen_dupi_vec(vece, t, 8 << vece);
+    tcg_gen_sub_vec(vece, t, t, sh);
+    if (right) {
+        tcg_gen_shlv_vec(vece, t, v1, t);
+        tcg_gen_shrv_vec(vece, v0, v1, sh);
+    } else {
+        tcg_gen_shrv_vec(vece, t, v1, t);
+        tcg_gen_shlv_vec(vece, v0, v1, sh);
+    }
+    tcg_gen_or_vec(vece, v0, v0, t);
+    tcg_temp_free_vec(t);
+}
+
+static void expand_vec_rotls(TCGType type, unsigned vece,
+                             TCGv_vec v0, TCGv_vec v1, TCGv_i32 lsh)
+{
+    TCGv_vec t = tcg_temp_new_vec(type);
+
+    tcg_debug_assert(vece != MO_8);
+
+    if (vece >= MO_32 ? have_avx512vl : have_avx512vbmi2) {
+        tcg_gen_dup_i32_vec(vece, t, lsh);
+        if (vece >= MO_32) {
+            tcg_gen_rotlv_vec(vece, v0, v1, t);
+        } else {
+            expand_vec_rotv(type, vece, v0, v1, t, false);
+        }
+    } else {
+        TCGv_i32 rsh = tcg_temp_new_i32();
+
+        tcg_gen_neg_i32(rsh, lsh);
+        tcg_gen_andi_i32(rsh, rsh, (8 << vece) - 1);
+        tcg_gen_shls_vec(vece, t, v1, lsh);
+        tcg_gen_shrs_vec(vece, v0, v1, rsh);
+        tcg_gen_or_vec(vece, v0, v0, t);
+
+        tcg_temp_free_i32(rsh);
+    }
+
+    tcg_temp_free_vec(t);
+}
+
+static void expand_vec_mul(TCGType type, unsigned vece,
+                           TCGv_vec v0, TCGv_vec v1, TCGv_vec v2)
+{
+    TCGv_vec t1, t2, t3, t4, zero;
+
+    tcg_debug_assert(vece == MO_8);
+
+    /*
+     * Unpack v1 bytes to words, 0 | x.
+     * Unpack v2 bytes to words, y | 0.
+     * This leaves the 8-bit result, x * y, with 8 bits of right padding.
+     * Shift logical right by 8 bits to clear the high 8 bytes before
+     * using an unsigned saturated pack.
+     *
+     * The difference between the V64, V128 and V256 cases is merely how
+     * we distribute the expansion between temporaries.
+     */
+    switch (type) {
+    case TCG_TYPE_V64:
+        t1 = tcg_temp_new_vec(TCG_TYPE_V128);
+        t2 = tcg_temp_new_vec(TCG_TYPE_V128);
+        zero = tcg_constant_vec(TCG_TYPE_V128, MO_8, 0);
+        vec_gen_3(INDEX_op_x86_punpckl_vec, TCG_TYPE_V128, MO_8,
+                  tcgv_vec_arg(t1), tcgv_vec_arg(v1), tcgv_vec_arg(zero));
+        vec_gen_3(INDEX_op_x86_punpckl_vec, TCG_TYPE_V128, MO_8,
+                  tcgv_vec_arg(t2), tcgv_vec_arg(zero), tcgv_vec_arg(v2));
+        tcg_gen_mul_vec(MO_16, t1, t1, t2);
+        tcg_gen_shri_vec(MO_16, t1, t1, 8);
+        vec_gen_3(INDEX_op_x86_packus_vec, TCG_TYPE_V128, MO_8,
+                  tcgv_vec_arg(v0), tcgv_vec_arg(t1), tcgv_vec_arg(t1));
+        tcg_temp_free_vec(t1);
+        tcg_temp_free_vec(t2);
+        break;
+
+    case TCG_TYPE_V128:
+    case TCG_TYPE_V256:
+        t1 = tcg_temp_new_vec(type);
+        t2 = tcg_temp_new_vec(type);
+        t3 = tcg_temp_new_vec(type);
+        t4 = tcg_temp_new_vec(type);
+        zero = tcg_constant_vec(TCG_TYPE_V128, MO_8, 0);
+        vec_gen_3(INDEX_op_x86_punpckl_vec, type, MO_8,
+                  tcgv_vec_arg(t1), tcgv_vec_arg(v1), tcgv_vec_arg(zero));
+        vec_gen_3(INDEX_op_x86_punpckl_vec, type, MO_8,
+                  tcgv_vec_arg(t2), tcgv_vec_arg(zero), tcgv_vec_arg(v2));
+        vec_gen_3(INDEX_op_x86_punpckh_vec, type, MO_8,
+                  tcgv_vec_arg(t3), tcgv_vec_arg(v1), tcgv_vec_arg(zero));
+        vec_gen_3(INDEX_op_x86_punpckh_vec, type, MO_8,
+                  tcgv_vec_arg(t4), tcgv_vec_arg(zero), tcgv_vec_arg(v2));
+        tcg_gen_mul_vec(MO_16, t1, t1, t2);
+        tcg_gen_mul_vec(MO_16, t3, t3, t4);
+        tcg_gen_shri_vec(MO_16, t1, t1, 8);
+        tcg_gen_shri_vec(MO_16, t3, t3, 8);
+        vec_gen_3(INDEX_op_x86_packus_vec, type, MO_8,
+                  tcgv_vec_arg(v0), tcgv_vec_arg(t1), tcgv_vec_arg(t3));
+        tcg_temp_free_vec(t1);
+        tcg_temp_free_vec(t2);
+        tcg_temp_free_vec(t3);
+        tcg_temp_free_vec(t4);
+        break;
+
+    default:
+        g_assert_not_reached();
+    }
+}
+
+static TCGCond expand_vec_cond(TCGType type, unsigned vece,
+                               TCGArg *a1, TCGArg *a2, TCGCond cond)
+{
+    /*
+     * Without AVX512, there are no 64-bit unsigned comparisons.
+     * We must bias the inputs so that they become signed.
+     * All other swapping and inversion are handled during code generation.
+     */
+    if (vece == MO_64 && !have_avx512dq && is_unsigned_cond(cond)) {
+        TCGv_vec v1 = temp_tcgv_vec(arg_temp(*a1));
+        TCGv_vec v2 = temp_tcgv_vec(arg_temp(*a2));
+        TCGv_vec t1 = tcg_temp_new_vec(type);
+        TCGv_vec t2 = tcg_temp_new_vec(type);
+        TCGv_vec t3 = tcg_constant_vec(type, vece, 1ull << ((8 << vece) - 1));
+
+        tcg_gen_sub_vec(vece, t1, v1, t3);
+        tcg_gen_sub_vec(vece, t2, v2, t3);
+        *a1 = tcgv_vec_arg(t1);
+        *a2 = tcgv_vec_arg(t2);
+        cond = tcg_signed_cond(cond);
+    }
+    return cond;
+}
+
+static void expand_vec_cmp(TCGType type, unsigned vece, TCGArg a0,
+                           TCGArg a1, TCGArg a2, TCGCond cond)
+{
+    cond = expand_vec_cond(type, vece, &a1, &a2, cond);
+    /* Expand directly; do not recurse.  */
+    vec_gen_4(INDEX_op_cmp_vec, type, vece, a0, a1, a2, cond);
+}
+
+static void expand_vec_cmpsel(TCGType type, unsigned vece, TCGArg a0,
+                              TCGArg a1, TCGArg a2,
+                              TCGArg a3, TCGArg a4, TCGCond cond)
+{
+    cond = expand_vec_cond(type, vece, &a1, &a2, cond);
+    /* Expand directly; do not recurse.  */
+    vec_gen_6(INDEX_op_cmpsel_vec, type, vece, a0, a1, a2, a3, a4, cond);
+}
+
+void tcg_expand_vec_op(TCGOpcode opc, TCGType type, unsigned vece,
+                       TCGArg a0, ...)
+{
+    va_list va;
+    TCGArg a1, a2, a3, a4, a5;
+    TCGv_vec v0, v1, v2;
+
+    va_start(va, a0);
+    a1 = va_arg(va, TCGArg);
+    a2 = va_arg(va, TCGArg);
+    v0 = temp_tcgv_vec(arg_temp(a0));
+    v1 = temp_tcgv_vec(arg_temp(a1));
+
+    switch (opc) {
+    case INDEX_op_shli_vec:
+        expand_vec_shi(type, vece, false, v0, v1, a2);
+        break;
+    case INDEX_op_shri_vec:
+        expand_vec_shi(type, vece, true, v0, v1, a2);
+        break;
+    case INDEX_op_sari_vec:
+        expand_vec_sari(type, vece, v0, v1, a2);
+        break;
+
+    case INDEX_op_rotli_vec:
+        expand_vec_rotli(type, vece, v0, v1, a2);
+        break;
+
+    case INDEX_op_rotls_vec:
+        expand_vec_rotls(type, vece, v0, v1, temp_tcgv_i32(arg_temp(a2)));
+        break;
+
+    case INDEX_op_rotlv_vec:
+        v2 = temp_tcgv_vec(arg_temp(a2));
+        expand_vec_rotv(type, vece, v0, v1, v2, false);
+        break;
+    case INDEX_op_rotrv_vec:
+        v2 = temp_tcgv_vec(arg_temp(a2));
+        expand_vec_rotv(type, vece, v0, v1, v2, true);
+        break;
+
+    case INDEX_op_mul_vec:
+        v2 = temp_tcgv_vec(arg_temp(a2));
+        expand_vec_mul(type, vece, v0, v1, v2);
+        break;
+
+    case INDEX_op_cmp_vec:
+        a3 = va_arg(va, TCGArg);
+        expand_vec_cmp(type, vece, a0, a1, a2, a3);
+        break;
+
+    case INDEX_op_cmpsel_vec:
+        a3 = va_arg(va, TCGArg);
+        a4 = va_arg(va, TCGArg);
+        a5 = va_arg(va, TCGArg);
+        expand_vec_cmpsel(type, vece, a0, a1, a2, a3, a4, a5);
+        break;
+
+    default:
+        break;
+    }
+
+    va_end(va);
+}
+
+static const int tcg_target_callee_save_regs[] = {
+#if TCG_TARGET_REG_BITS == 64
+    TCG_REG_RBP,
+    TCG_REG_RBX,
+#if defined(_WIN64)
+    TCG_REG_RDI,
+    TCG_REG_RSI,
+#endif
+    TCG_REG_R12,
+    TCG_REG_R13,
+    TCG_REG_R14, /* Currently used for the global env. */
+    TCG_REG_R15,
+#else
+    TCG_REG_EBP, /* Currently used for the global env. */
+    TCG_REG_EBX,
+    TCG_REG_ESI,
+    TCG_REG_EDI,
+#endif
+};
+
+/* Compute frame size via macros, to share between tcg_target_qemu_prologue
+   and tcg_register_jit.  */
+
+#define PUSH_SIZE \
+    ((1 + ARRAY_SIZE(tcg_target_callee_save_regs)) \
+     * (TCG_TARGET_REG_BITS / 8))
+
+#define FRAME_SIZE \
+    ((PUSH_SIZE \
+      + TCG_STATIC_CALL_ARGS_SIZE \
+      + CPU_TEMP_BUF_NLONGS * sizeof(long) \
+      + TCG_TARGET_STACK_ALIGN - 1) \
+     & ~(TCG_TARGET_STACK_ALIGN - 1))
+
+/* Generate global QEMU prologue and epilogue code */
+static void tcg_target_qemu_prologue(TCGContext *s)
+{
+    int i, stack_addend;
+
+    /* TB prologue */
+
+    /* Reserve some stack space, also for TCG temps.  */
+    stack_addend = FRAME_SIZE - PUSH_SIZE;
+    tcg_set_frame(s, TCG_REG_CALL_STACK, TCG_STATIC_CALL_ARGS_SIZE,
+                  CPU_TEMP_BUF_NLONGS * sizeof(long));
+
+    /* Save all callee saved registers.  */
+    for (i = 0; i < ARRAY_SIZE(tcg_target_callee_save_regs); i++) {
+        tcg_out_push(s, tcg_target_callee_save_regs[i]);
+    }
+
+    if (TCG_TARGET_REG_BITS == 32) {
+        tcg_out_ld(s, TCG_TYPE_PTR, TCG_AREG0, TCG_REG_ESP,
+                   (ARRAY_SIZE(tcg_target_callee_save_regs) + 1) * 4);
+        tcg_out_addi(s, TCG_REG_ESP, -stack_addend);
+        /* jmp *tb.  */
+        tcg_out_modrm_offset(s, OPC_GRP5, EXT5_JMPN_Ev, TCG_REG_ESP,
+                             (ARRAY_SIZE(tcg_target_callee_save_regs) + 2) * 4
+                             + stack_addend);
+    } else {
+        tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);
+        tcg_out_addi(s, TCG_REG_ESP, -stack_addend);
+        /* jmp *tb.  */
+        tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, tcg_target_call_iarg_regs[1]);
+    }
+
+    /*
+     * Return path for goto_ptr. Set return value to 0, a-la exit_tb,
+     * and fall through to the rest of the epilogue.
+     */
+    tcg_code_gen_epilogue = tcg_splitwx_to_rx(s->code_ptr);
+    tcg_out_movi(s, TCG_TYPE_REG, TCG_REG_EAX, 0);
+
+    /* TB epilogue */
+    tb_ret_addr = tcg_splitwx_to_rx(s->code_ptr);
+
+    tcg_out_addi(s, TCG_REG_CALL_STACK, stack_addend);
+
+    if (have_avx2) {
+        tcg_out_vex_opc(s, OPC_VZEROUPPER, 0, 0, 0, 0);
+    }
+    for (i = ARRAY_SIZE(tcg_target_callee_save_regs) - 1; i >= 0; i--) {
+        tcg_out_pop(s, tcg_target_callee_save_regs[i]);
+    }
+    tcg_out_opc(s, OPC_RET, 0, 0, 0);
+
+#ifdef TCG_SHARED_LDST_POOL
+#ifdef SINAPIS_RAS_X64
+    sinapis_ras_x64 = g_strcmp0(g_getenv("SINAPIS_TCG_RAS"), "0") &&
+                      !g_getenv("VPHONE_RAS_STATS");
+    sinapis_ras_two_way = g_strcmp0(g_getenv("FASTQVM_IBC_2WAY"), "0") != 0;
+#endif
+    /* Each pair is indexed by MemOp size and the load/store direction. */
+    while ((uintptr_t)s->code_ptr & 7) {
+        tcg_out8(s, 0x90);
+    }
+    s->data_gen_ptr = s->code_ptr;
+    ldst_pool = tcg_splitwx_to_rx(s->code_ptr);
+    for (i = MO_8; i <= MO_128; i++) {
+        tcg_out64(s, (uintptr_t)qemu_ld_helpers[i]);
+        tcg_out64(s, (uintptr_t)qemu_st_helpers[i]);
+    }
+#ifdef SINAPIS_RAS_X64
+    sinapis_exit_pool = tcg_splitwx_to_rx(s->code_ptr);
+    for (size_t k = 0; k < ARRAY_SIZE(sinapis_exit_helpers); k++) {
+        tcg_out64(s, (uintptr_t)sinapis_exit_helpers[k]);
+    }
+#endif
+#endif
+}
+
+static void tcg_out_tb_start(TCGContext *s)
+{
+#ifdef TCG_SHARED_LDST_POOL
+    /* Code buffer overflow can abandon a window during register allocation. */
+    s->reserved_regs &= ~SOFTMMU_RESERVE_REGS;
+#endif
+}
+
+static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
+{
+    memset(p, 0x90, count);
+}
+
+static void tcg_target_init(TCGContext *s)
+{
+#if TCG_TARGET_REG_BITS == 64
+    x64_jit_extra = g_strcmp0(g_getenv("FASTQVM_X64_JIT_EXTRA"), "0") != 0;
+    if (x64_jit_extra) {
+        /* Keep the saved prefix. Prefer bases without R12's SIB or
+         * R13's displacement, then low registers for shorter encodings. */
+        static const int gpr_order[] = {
+            TCG_REG_RBP, TCG_REG_RBX, TCG_REG_R14, TCG_REG_R15,
+            TCG_REG_R12, TCG_REG_R13, TCG_REG_RAX, TCG_REG_RCX,
+            TCG_REG_RDX, TCG_REG_R10, TCG_REG_R11, TCG_REG_R9,
+            TCG_REG_R8, TCG_REG_RSI, TCG_REG_RDI,
+        };
+
+        memcpy(tcg_target_reg_alloc_order, gpr_order, sizeof(gpr_order));
+    }
+#endif
+    tcg_target_available_regs[TCG_TYPE_I32] = ALL_GENERAL_REGS;
+    if (TCG_TARGET_REG_BITS == 64) {
+        tcg_target_available_regs[TCG_TYPE_I64] = ALL_GENERAL_REGS;
+    }
+    if (have_avx1) {
+        tcg_target_available_regs[TCG_TYPE_V64] = ALL_VECTOR_REGS;
+        tcg_target_available_regs[TCG_TYPE_V128] = ALL_VECTOR_REGS;
+    }
+    if (have_avx2) {
+        tcg_target_available_regs[TCG_TYPE_V256] = ALL_VECTOR_REGS;
+    }
+    if (TCG_TARGET_HAS_fp) {
+        tcg_target_available_regs[TCG_TYPE_F32] = ALL_VECTOR_REGS;
+        tcg_target_available_regs[TCG_TYPE_F64] = ALL_VECTOR_REGS;
+        if (have_f16c) {
+            tcg_target_available_regs[TCG_TYPE_F16] = ALL_VECTOR_REGS;
+        }
+    }
+
+    tcg_target_call_clobber_regs = ALL_VECTOR_REGS;
+    tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_EAX);
+    tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_EDX);
+    tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_ECX);
+    if (TCG_TARGET_REG_BITS == 64) {
+#if !defined(_WIN64)
+        tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_RDI);
+        tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_RSI);
+#endif
+        tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_R8);
+        tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_R9);
+        tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_R10);
+        tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_R11);
+    }
+
+    s->reserved_regs = 0;
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_CALL_STACK);
+    tcg_regset_set_reg(s->reserved_regs, TCG_TMP_VEC);
+#ifdef _WIN64
+    /* These are call saved, and we don't save them, so don't use them. */
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM6);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM7);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM8);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM9);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM10);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM11);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM12);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM13);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM14);
+    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM15);
+#endif
+}
+
+typedef struct {
+    DebugFrameHeader h;
+    uint8_t fde_def_cfa[4];
+    uint8_t fde_reg_ofs[14];
+} DebugFrame;
+
+/* We're expecting a 2 byte uleb128 encoded value.  */
+QEMU_BUILD_BUG_ON(FRAME_SIZE >= (1 << 14));
+
+#if !defined(__ELF__)
+    /* Host machine without ELF. */
+#elif TCG_TARGET_REG_BITS == 64
+#define ELF_HOST_MACHINE EM_X86_64
+static const DebugFrame debug_frame = {
+    .h.cie.len = sizeof(DebugFrameCIE)-4, /* length after .len member */
+    .h.cie.id = -1,
+    .h.cie.version = 1,
+    .h.cie.code_align = 1,
+    .h.cie.data_align = 0x78,             /* sleb128 -8 */
+    .h.cie.return_column = 16,
+
+    /* Total FDE size does not include the "len" member.  */
+    .h.fde.len = sizeof(DebugFrame) - offsetof(DebugFrame, h.fde.cie_offset),
+
+    .fde_def_cfa = {
+        12, 7,                          /* DW_CFA_def_cfa %rsp, ... */
+        (FRAME_SIZE & 0x7f) | 0x80,     /* ... uleb128 FRAME_SIZE */
+        (FRAME_SIZE >> 7)
+    },
+    .fde_reg_ofs = {
+        0x90, 1,                        /* DW_CFA_offset, %rip, -8 */
+        /* The following ordering must match tcg_target_callee_save_regs.  */
+        0x86, 2,                        /* DW_CFA_offset, %rbp, -16 */
+        0x83, 3,                        /* DW_CFA_offset, %rbx, -24 */
+        0x8c, 4,                        /* DW_CFA_offset, %r12, -32 */
+        0x8d, 5,                        /* DW_CFA_offset, %r13, -40 */
+        0x8e, 6,                        /* DW_CFA_offset, %r14, -48 */
+        0x8f, 7,                        /* DW_CFA_offset, %r15, -56 */
+    }
+};
+#else
+#define ELF_HOST_MACHINE EM_386
+static const DebugFrame debug_frame = {
+    .h.cie.len = sizeof(DebugFrameCIE)-4, /* length after .len member */
+    .h.cie.id = -1,
+    .h.cie.version = 1,
+    .h.cie.code_align = 1,
+    .h.cie.data_align = 0x7c,             /* sleb128 -4 */
+    .h.cie.return_column = 8,
+
+    /* Total FDE size does not include the "len" member.  */
+    .h.fde.len = sizeof(DebugFrame) - offsetof(DebugFrame, h.fde.cie_offset),
+
+    .fde_def_cfa = {
+        12, 4,                          /* DW_CFA_def_cfa %esp, ... */
+        (FRAME_SIZE & 0x7f) | 0x80,     /* ... uleb128 FRAME_SIZE */
+        (FRAME_SIZE >> 7)
+    },
+    .fde_reg_ofs = {
+        0x88, 1,                        /* DW_CFA_offset, %eip, -4 */
+        /* The following ordering must match tcg_target_callee_save_regs.  */
+        0x85, 2,                        /* DW_CFA_offset, %ebp, -8 */
+        0x83, 3,                        /* DW_CFA_offset, %ebx, -12 */
+        0x86, 4,                        /* DW_CFA_offset, %esi, -16 */
+        0x87, 5,                        /* DW_CFA_offset, %edi, -20 */
+    }
+};
+#endif
+
+#if defined(ELF_HOST_MACHINE)
+void tcg_register_jit(const void *buf, size_t buf_size)
+{
+    tcg_register_jit_int(buf, buf_size, &debug_frame, sizeof(debug_frame));
+}
+#endif

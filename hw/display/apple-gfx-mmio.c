@@ -1,0 +1,291 @@
+/*
+ * QEMU Apple paravirtualized graphics device, MMIO (arm64) variant
+ *
+ * Copyright © 2023 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * macOS guests drive a paravirtualized GPU, the device of Apple's
+ * ParavirtualizedGraphics.framework, which implements 3d graphics passthrough
+ * to the host as well as a proprietary guest communication channel. This
+ * device model drives reims-vgpu, a library that implements the host side of
+ * that device, from within QEMU as an MMIO-based system device for macOS on
+ * arm64 VMs. Its second MMIO region is the IOSurface device, which maps the
+ * guest's IOSurfaces.
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/main-loop.h"
+#include "hw/sysbus.h"
+#include "hw/irq.h"
+#include "migration/vmstate.h"
+#include "apple-gfx.h"
+#include "trace.h"
+
+OBJECT_DECLARE_SIMPLE_TYPE(AppleGFXMMIOState, APPLE_GFX_MMIO)
+
+struct AppleGFXMMIOState {
+    SysBusDevice parent_obj;
+
+    AppleGFXState common;
+
+    qemu_irq irq_gfx;
+    qemu_irq irq_iosfc;
+    MemoryRegion iomem_iosfc;
+    /* log2 of the guest's page size; arm64 guests use 16 KiB pages */
+    uint32_t guest_page_shift;
+    bool process_isolation;
+};
+
+/*
+ * The IOSurface device's registers are 64 bits wide, and QEMU reads and
+ * writes them as 32: a value read is truncated, then zero-extended, and a
+ * value written is truncated. The vCPU calls the library itself, as
+ * apple-gfx.c's accesses do: an access waits only on the IOSurface device's
+ * thread, whose one callback schedules a BH.
+ */
+static uint64_t iosfc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    AppleGFXMMIOState *s = opaque;
+    uint64_t value = (uint32_t)rvg_iosurface_device_mmio_read(s->common.mapper,
+                                                              offset);
+
+    trace_apple_gfx_mmio_iosfc_read(offset, value);
+    return value;
+}
+
+static void iosfc_write(void *opaque, hwaddr offset, uint64_t val,
+                        unsigned size)
+{
+    AppleGFXMMIOState *s = opaque;
+
+#ifndef RVG_IOSURFACE_SNAPSHOT_VERSION
+    qatomic_set(&s->common.mapper_used, true);
+#endif
+    rvg_iosurface_device_mmio_write(s->common.mapper, offset, (uint32_t)val);
+    trace_apple_gfx_mmio_iosfc_write(offset, val);
+}
+
+static const MemoryRegionOps apple_iosfc_ops = {
+    .read = iosfc_read,
+    .write = iosfc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 4,
+        .max_access_size = 8,
+    },
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 8,
+    },
+};
+
+static void raise_irq_bh(void *opaque)
+{
+    AppleGFXMMIOState *s = opaque;
+
+    qemu_irq_pulse(s->irq_gfx);
+    qatomic_dec(&s->common.irq_pending);
+}
+
+static void raise_iosfc_irq_bh(void *opaque)
+{
+    AppleGFXMMIOState *s = opaque;
+
+    qemu_irq_pulse(s->irq_iosfc);
+    qatomic_dec(&s->common.irq_pending);
+}
+
+/* On the IOSurface device's own thread. */
+static void apple_gfx_mmio_iosfc_raise_interrupt_cb(void *ctx, uint32_t vector)
+{
+    AppleGFXMMIOState *s = ctx;
+
+    trace_apple_gfx_iosfc_raise_irq(vector);
+    qatomic_inc(&s->common.irq_pending);
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), raise_iosfc_irq_bh, s);
+}
+
+static bool apple_gfx_mmio_create_iosurface_device(AppleGFXMMIOState *s,
+                                                   Error **errp)
+{
+    /* The library copies the ranges. */
+    g_autoptr(GArray) memory_ranges = apple_gfx_new_memory_ranges(NULL);
+    RvgMemoryMap memory_map = {
+        .ranges = (const RvgMemoryRange *)memory_ranges->data,
+        .range_count = memory_ranges->len,
+    };
+    RvgIOSurfaceCallbacks callbacks = {
+        .struct_size = sizeof(callbacks),
+        .ctx = s,
+        .raise_interrupt = apple_gfx_mmio_iosfc_raise_interrupt_cb,
+    };
+    RvgIOSurfaceDeviceConfig config = {
+        .struct_size = sizeof(config),
+        .memory_map = &memory_map,
+        .callbacks = &callbacks,
+        .guest_page_shift = s->guest_page_shift,
+    };
+    RvgStatus status;
+
+    status = rvg_iosurface_device_create(&config, &s->common.mapper);
+    if (status != RVG_OK) {
+        error_setg(errp, "apple-gfx-mmio: rvg_iosurface_device_create: %s",
+                   rvg_status_message(status));
+        return false;
+    }
+    return true;
+}
+
+/*
+ * On a library thread (a FIFO's or the device's reporting thread), or inside
+ * a call that may call back: an MMIO access, on the vCPU's thread, or
+ * apple_gfx_mmio_reset's.
+ */
+static void apple_gfx_mmio_raise_interrupt_cb(void *ctx, uint32_t vector)
+{
+    AppleGFXMMIOState *s = ctx;
+
+    trace_apple_gfx_raise_irq(vector);
+    qatomic_inc(&s->common.irq_pending);
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), raise_irq_bh, s);
+}
+
+static void apple_gfx_mmio_realize(DeviceState *dev, Error **errp)
+{
+    AppleGFXMMIOState *s = APPLE_GFX_MMIO(dev);
+    RvgHostCallbacks callbacks = {
+        .struct_size = sizeof(callbacks),
+        .ctx = s,
+        .raise_interrupt = apple_gfx_mmio_raise_interrupt_cb,
+    };
+    RvgDeviceConfig config = {
+        .struct_size = sizeof(config),
+        /* The IOSurface device made below maps the guest's IOSurfaces. */
+        .use_iosurface_mapper = true,
+        .process_isolation = s->process_isolation,
+        .callbacks = &callbacks,
+        .guest_page_shift = s->guest_page_shift,
+    };
+
+    if (!apple_gfx_common_realize(&s->common, dev, &config, errp)) {
+        return;
+    }
+
+    apple_gfx_mmio_create_iosurface_device(s, errp);
+}
+
+static void apple_gfx_mmio_init(Object *obj)
+{
+    AppleGFXMMIOState *s = APPLE_GFX_MMIO(obj);
+
+    apple_gfx_common_init(obj, &s->common, TYPE_APPLE_GFX_MMIO);
+
+    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->common.iomem_gfx);
+    memory_region_init_io(&s->iomem_iosfc, obj, &apple_iosfc_ops, s,
+                          TYPE_APPLE_GFX_MMIO, 0x10000);
+    memory_region_enable_lockless_io(&s->iomem_iosfc);
+    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem_iosfc);
+    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq_gfx);
+    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq_iosfc);
+}
+
+static void apple_gfx_mmio_finalize(Object *obj)
+{
+    AppleGFXMMIOState *s = APPLE_GFX_MMIO(obj);
+
+    apple_gfx_common_finalize(&s->common);
+}
+
+static void apple_gfx_mmio_reset(Object *obj, ResetType type)
+{
+    AppleGFXMMIOState *s = APPLE_GFX_MMIO(obj);
+
+    g_clear_pointer(&s->common.mapper_blob, g_free);
+    apple_gfx_drain(&s->common);
+    rvg_bytes_free(s->common.suspended);
+    s->common.suspended = (RvgBytes) { 0 };
+    if (s->common.resume_pending && type != RESET_TYPE_SNAPSHOT_LOAD) {
+        /* A cold boot must leave reims' no-mapping phase before guest MMIO.
+         * Another snapshot replaces the staged registers in will_resume. */
+        rvg_device_did_resume(s->common.pgdev);
+    }
+    s->common.resume_pending = false;
+    rvg_device_reset(s->common.pgdev);
+    s->common.quiescing = false;
+}
+
+static const VMStateDescription vmstate_apple_gfx_mmio = {
+    .name = TYPE_APPLE_GFX_MMIO,
+#ifdef RVG_IOSURFACE_SNAPSHOT_VERSION
+    /* v1 omitted the mapper. Its guest mappings cannot be reconstructed. */
+    .version_id = 2,
+    .minimum_version_id = 2,
+#else
+    .version_id = 1,
+    .minimum_version_id = 1,
+#endif
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(guest_page_shift, AppleGFXMMIOState, NULL),
+        VMSTATE_STRUCT(common, AppleGFXMMIOState, 1, vmstate_apple_gfx,
+                       AppleGFXState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const Property apple_gfx_mmio_properties[] = {
+    DEFINE_PROP_ARRAY("display-modes", AppleGFXMMIOState,
+                      common.num_display_modes, common.display_modes,
+                      qdev_prop_apple_gfx_display_mode, AppleGFXDisplayMode),
+    /* The guest's display ports, 1 to RVG_MAX_DISPLAY_PORTS. */
+    DEFINE_PROP_UINT32("displays", AppleGFXMMIOState, common.num_displays, 1),
+    /*
+     * In window mode, the mode the guest runs first, scaled by the window:
+     * "<width>x<height>" (default 1920x1080), at 1x or followed by "@<ppi>",
+     * the density the guest is told for it, or "host" for the host screen's
+     * own modes at its density.
+     */
+    DEFINE_PROP_STRING("resolution", AppleGFXMMIOState, common.resolution),
+    /* An explicit display-modes list describes the native panel, first. */
+    DEFINE_PROP_UINT32("pixels-per-inch", AppleGFXMMIOState,
+                       common.pixels_per_inch, 0),
+    /*
+     * The library's default is its own build's page size; on an x86_64 host
+     * that would be 4 KiB, while every guest of this arm64 device uses 16.
+     */
+    /*
+     * Each user task in its own host process, as on macOS. On Linux that needs
+     * every guest RAM range mapped in whole guest pages; turn it off to run
+     * the tasks in QEMU's process.
+     */
+    DEFINE_PROP_BOOL("process-isolation", AppleGFXMMIOState,
+                     process_isolation, true),
+    DEFINE_PROP_UINT32("guest-page-shift", AppleGFXMMIOState,
+                       guest_page_shift, 14),
+};
+
+static void apple_gfx_mmio_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
+
+    rc->phases.hold = apple_gfx_mmio_reset;
+    dc->hotpluggable = false;
+    dc->realize = apple_gfx_mmio_realize;
+    dc->vmsd = &vmstate_apple_gfx_mmio;
+
+    device_class_set_props(dc, apple_gfx_mmio_properties);
+}
+
+static const TypeInfo apple_gfx_mmio_types[] = {
+    {
+        .name          = TYPE_APPLE_GFX_MMIO,
+        .parent        = TYPE_SYS_BUS_DEVICE,
+        .instance_size = sizeof(AppleGFXMMIOState),
+        .class_init    = apple_gfx_mmio_class_init,
+        .instance_init = apple_gfx_mmio_init,
+        .instance_finalize = apple_gfx_mmio_finalize,
+    }
+};
+DEFINE_TYPES(apple_gfx_mmio_types)

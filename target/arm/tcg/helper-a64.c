@@ -1,0 +1,2343 @@
+/*
+ *  AArch64 specific helpers
+ *
+ *  Copyright (c) 2013 Alexander Graf <agraf@suse.de>
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "cpu.h"
+#include "gdbstub/helpers.h"
+#include "exec/helper-proto.h"
+#include "qemu/host-utils.h"
+#include "qemu/log.h"
+#include "qemu/main-loop.h"
+#include "qemu/bitops.h"
+#include "internals.h"
+#include "qemu/crc32c.h"
+#include "exec/cpu-common.h"
+#include "accel/tcg/cpu-ldst.h"
+#include "accel/tcg/probe.h"
+#include "exec/target_page.h"
+#include "exec/tlb-flags.h"
+#include "exec/cputlb.h"
+#include "qemu/int128.h"
+#include "qemu/atomic128.h"
+#include "fpu/softfloat.h"
+#include "vec_internal.h"
+#include "WKdm.h"
+
+#if defined(__aarch64__) && defined(CONFIG_LINUX) && defined(CONFIG_GETAUXVAL)
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#define HAVE_HOST_CRC32C
+#elif defined(__x86_64__) && defined(CONFIG_CPUID_H)
+#define HAVE_HOST_CRC32C
+#include "host/cpuinfo.h"
+#include "qemu/cpuid.h"
+#include <nmmintrin.h>
+#endif
+
+#if defined(CONFIG_SOFTMMU) && !defined(CONFIG_PLUGIN)
+#include "sinapis-pixels.c.inc"
+
+void HELPER(sinapis_ldst1_slow)(CPUARMState *env, uint64_t addr, uint32_t oi,
+                                uint32_t rt, uint32_t rpt, uint32_t store)
+{
+    uintptr_t ra = GETPC();
+
+    for (unsigned r = 0; r < rpt; r++) {
+        uint64_t *reg = aa64_vfp_qreg(env, (rt + r) % 32);
+
+        for (unsigned i = 0; i < 2; i++, addr += 8) {
+            if (store) {
+                cpu_stq_mmu(env, addr, reg[i], oi, ra);
+            } else {
+                reg[i] = cpu_ldq_mmu(env, addr, oi, ra);
+            }
+        }
+    }
+}
+#endif
+
+/* C2.4.7 Multiply and divide */
+/* special cases for 0 and LLONG_MIN are mandated by the standard */
+uint64_t HELPER(udiv64)(uint64_t num, uint64_t den)
+{
+    if (den == 0) {
+        return 0;
+    }
+    return num / den;
+}
+
+int64_t HELPER(sdiv64)(int64_t num, int64_t den)
+{
+    if (den == 0) {
+        return 0;
+    }
+    if (num == LLONG_MIN && den == -1) {
+        return LLONG_MIN;
+    }
+    return num / den;
+}
+
+uint64_t HELPER(rbit64)(uint64_t x)
+{
+#if defined(__aarch64__) && !__has_builtin(__builtin_bitreverse64)
+    asm("rbit %0, %1" : "=r"(x) : "r"(x));
+    return x;
+#else
+    return revbit64(x);
+#endif
+}
+
+void HELPER(msr_i_spsel)(CPUARMState *env, uint32_t imm)
+{
+    update_spsel(env, imm);
+}
+
+void HELPER(msr_set_allint_el1)(CPUARMState *env)
+{
+    /* ALLINT update to PSTATE. */
+    if (arm_hcrx_el2_eff(env) & HCRX_TALLINT) {
+        raise_exception_ra(env, EXCP_UDEF,
+                           syn_aa64_sysregtrap(0, 1, 0, 4, 1, 0x1f, 0), 2,
+                           GETPC());
+    }
+
+    env->pstate |= PSTATE_ALLINT;
+}
+
+static void daif_check(CPUARMState *env, uint32_t op,
+                       uint32_t imm, uintptr_t ra)
+{
+    /* DAIF update to PSTATE. This is OK from EL0 only if UMA is set.  */
+    if (arm_current_el(env) == 0 && !(arm_sctlr(env, 0) & SCTLR_UMA)) {
+        raise_exception_ra(env, EXCP_UDEF,
+                           syn_aa64_sysregtrap(0, extract32(op, 0, 3),
+                                               extract32(op, 3, 3), 4,
+                                               imm, 0x1f, 0),
+                           exception_target_el(env), ra);
+    }
+}
+
+void HELPER(msr_i_daifset)(CPUARMState *env, uint32_t imm)
+{
+    daif_check(env, 0x1e, imm, GETPC());
+    env->daif |= (imm << 6) & PSTATE_DAIF;
+    arm_rebuild_hflags(env);
+}
+
+void HELPER(msr_i_daifclear)(CPUARMState *env, uint32_t imm)
+{
+    daif_check(env, 0x1f, imm, GETPC());
+    env->daif &= ~((imm << 6) & PSTATE_DAIF);
+    arm_rebuild_hflags(env);
+}
+
+/* Convert a softfloat float_relation_ (as returned by
+ * the float*_compare functions) to the correct ARM
+ * NZCV flag state.
+ */
+static inline uint32_t float_rel_to_flags(int res)
+{
+    uint64_t flags;
+    switch (res) {
+    case float_relation_equal:
+        flags = PSTATE_Z | PSTATE_C;
+        break;
+    case float_relation_less:
+        flags = PSTATE_N;
+        break;
+    case float_relation_greater:
+        flags = PSTATE_C;
+        break;
+    case float_relation_unordered:
+    default:
+        flags = PSTATE_C | PSTATE_V;
+        break;
+    }
+    return flags;
+}
+
+/*
+ * For normals and zero the magnitude bits are already ordered. Negate
+ * negative magnitudes to reverse their order and map both zeros to 0.
+ * Softfloat handles unordered inputs and denormal exception flags.
+ */
+#define A64_FCMP(NAME, TYPE, SIZE, CMP)                                 \
+uint64_t HELPER(NAME)(TYPE x, TYPE y, float_status *fpst)               \
+{                                                                       \
+    float##SIZE a = x, b = y;                                           \
+                                                                        \
+    if (likely((float##SIZE##_is_normal(a) || float##SIZE##_is_zero(a)) && \
+               (float##SIZE##_is_normal(b) || float##SIZE##_is_zero(b)))) { \
+        int##SIZE##_t ax = float##SIZE##_abs(a);                        \
+        int##SIZE##_t bx = float##SIZE##_abs(b);                        \
+                                                                        \
+        ax = float##SIZE##_is_neg(a) ? -ax : ax;                        \
+        bx = float##SIZE##_is_neg(b) ? -bx : bx;                        \
+        return ax == bx ? PSTATE_Z | PSTATE_C                           \
+                        : ax < bx ? PSTATE_N : PSTATE_C;                \
+    }                                                                   \
+    return float_rel_to_flags(float##SIZE##_##CMP(a, b, fpst));         \
+}
+
+A64_FCMP(vfp_cmph_a64, uint32_t, 16, compare_quiet)
+A64_FCMP(vfp_cmpeh_a64, uint32_t, 16, compare)
+A64_FCMP(vfp_cmps_a64, float32, 32, compare_quiet)
+A64_FCMP(vfp_cmpes_a64, float32, 32, compare)
+A64_FCMP(vfp_cmpd_a64, float64, 64, compare_quiet)
+A64_FCMP(vfp_cmped_a64, float64, 64, compare)
+#undef A64_FCMP
+
+float32 HELPER(vfp_mulxs)(float32 a, float32 b, float_status *fpst)
+{
+    a = float32_squash_input_denormal(a, fpst);
+    b = float32_squash_input_denormal(b, fpst);
+
+    if ((float32_is_zero(a) && float32_is_infinity(b)) ||
+        (float32_is_infinity(a) && float32_is_zero(b))) {
+        /* 2.0 with the sign bit set to sign(A) XOR sign(B) */
+        return make_float32((1U << 30) |
+                            ((float32_val(a) ^ float32_val(b)) & (1U << 31)));
+    }
+    return float32_mul(a, b, fpst);
+}
+
+float64 HELPER(vfp_mulxd)(float64 a, float64 b, float_status *fpst)
+{
+    a = float64_squash_input_denormal(a, fpst);
+    b = float64_squash_input_denormal(b, fpst);
+
+    if ((float64_is_zero(a) && float64_is_infinity(b)) ||
+        (float64_is_infinity(a) && float64_is_zero(b))) {
+        /* 2.0 with the sign bit set to sign(A) XOR sign(B) */
+        return make_float64((1ULL << 62) |
+                            ((float64_val(a) ^ float64_val(b)) & (1ULL << 63)));
+    }
+    return float64_mul(a, b, fpst);
+}
+
+/* 64bit/double versions of the neon float compare functions */
+uint64_t HELPER(neon_ceq_f64)(float64 a, float64 b, float_status *fpst)
+{
+    return -float64_eq_quiet(a, b, fpst);
+}
+
+uint64_t HELPER(neon_cge_f64)(float64 a, float64 b, float_status *fpst)
+{
+    return -float64_le(b, a, fpst);
+}
+
+uint64_t HELPER(neon_cgt_f64)(float64 a, float64 b, float_status *fpst)
+{
+    return -float64_lt(b, a, fpst);
+}
+
+/*
+ * Reciprocal step and sqrt step. Note that unlike the A32/T32
+ * versions, these do a fully fused multiply-add or
+ * multiply-add-and-halve.
+ * The FPCR.AH == 1 versions need to avoid flipping the sign of NaN.
+ */
+#define DO_RECIP_STEP(NAME, CTYPE, FLOATTYPE, CHSFN, SQRT)             \
+    CTYPE HELPER(NAME)(CTYPE a, CTYPE b, float_status *fpst)            \
+    {                                                                   \
+        /* Only exponent zero can need flushing or produce 0 * Inf. */  \
+        if (unlikely(FLOATTYPE##_is_zero_or_denormal(a) ||              \
+                     FLOATTYPE##_is_zero_or_denormal(b))) {             \
+            a = FLOATTYPE##_squash_input_denormal(a, fpst);             \
+            b = FLOATTYPE##_squash_input_denormal(b, fpst);             \
+            if ((FLOATTYPE##_is_infinity(a) && FLOATTYPE##_is_zero(b)) || \
+                (FLOATTYPE##_is_infinity(b) && FLOATTYPE##_is_zero(a))) { \
+                return SQRT ? FLOATTYPE##_one_point_five : FLOATTYPE##_two; \
+            }                                                           \
+        }                                                               \
+        a = FLOATTYPE##_##CHSFN(a);                                     \
+        if (SQRT) {                                                     \
+            return FLOATTYPE##_muladd_scalbn(a, b, FLOATTYPE##_three,   \
+                                             -1, 0, fpst);              \
+        }                                                               \
+        return FLOATTYPE##_muladd(a, b, FLOATTYPE##_two, 0, fpst);      \
+    }
+
+DO_RECIP_STEP(recpsf_f16, uint32_t, float16, chs, false)
+DO_RECIP_STEP(recpsf_f32, float32, float32, chs, false)
+DO_RECIP_STEP(recpsf_f64, float64, float64, chs, false)
+DO_RECIP_STEP(recpsf_ah_f16, uint32_t, float16, ah_chs, false)
+DO_RECIP_STEP(recpsf_ah_f32, float32, float32, ah_chs, false)
+DO_RECIP_STEP(recpsf_ah_f64, float64, float64, ah_chs, false)
+DO_RECIP_STEP(rsqrtsf_f16, uint32_t, float16, chs, true)
+DO_RECIP_STEP(rsqrtsf_f32, float32, float32, chs, true)
+DO_RECIP_STEP(rsqrtsf_f64, float64, float64, chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f16, uint32_t, float16, ah_chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f32, float32, float32, ah_chs, true)
+DO_RECIP_STEP(rsqrtsf_ah_f64, float64, float64, ah_chs, true)
+#undef DO_RECIP_STEP
+
+/* Floating-point reciprocal exponent - see FPRecpX in ARM ARM */
+uint32_t HELPER(frecpx_f16)(uint32_t a, float_status *fpst)
+{
+    uint16_t val16, sbit;
+    int16_t exp;
+
+    if (float16_is_any_nan(a)) {
+        float16 nan = a;
+        if (float16_is_signaling_nan(a, fpst)) {
+            float_raise(float_flag_invalid, fpst);
+            if (!fpst->default_nan_mode) {
+                nan = float16_silence_nan(a, fpst);
+            }
+        }
+        if (fpst->default_nan_mode) {
+            nan = float16_default_nan(fpst);
+        }
+        return nan;
+    }
+
+    a = float16_squash_input_denormal(a, fpst);
+
+    val16 = float16_val(a);
+    sbit = 0x8000 & val16;
+    exp = extract32(val16, 10, 5);
+
+    if (exp == 0) {
+        return make_float16(deposit32(sbit, 10, 5, 0x1e));
+    } else {
+        return make_float16(deposit32(sbit, 10, 5, ~exp));
+    }
+}
+
+float32 HELPER(frecpx_f32)(float32 a, float_status *fpst)
+{
+    uint32_t val32, sbit;
+    int32_t exp;
+
+    if (float32_is_any_nan(a)) {
+        float32 nan = a;
+        if (float32_is_signaling_nan(a, fpst)) {
+            float_raise(float_flag_invalid, fpst);
+            if (!fpst->default_nan_mode) {
+                nan = float32_silence_nan(a, fpst);
+            }
+        }
+        if (fpst->default_nan_mode) {
+            nan = float32_default_nan(fpst);
+        }
+        return nan;
+    }
+
+    a = float32_squash_input_denormal(a, fpst);
+
+    val32 = float32_val(a);
+    sbit = 0x80000000ULL & val32;
+    exp = extract32(val32, 23, 8);
+
+    if (exp == 0) {
+        return make_float32(sbit | (0xfe << 23));
+    } else {
+        return make_float32(sbit | (~exp & 0xff) << 23);
+    }
+}
+
+float64 HELPER(frecpx_f64)(float64 a, float_status *fpst)
+{
+    uint64_t val64, sbit;
+    int64_t exp;
+
+    if (float64_is_any_nan(a)) {
+        float64 nan = a;
+        if (float64_is_signaling_nan(a, fpst)) {
+            float_raise(float_flag_invalid, fpst);
+            if (!fpst->default_nan_mode) {
+                nan = float64_silence_nan(a, fpst);
+            }
+        }
+        if (fpst->default_nan_mode) {
+            nan = float64_default_nan(fpst);
+        }
+        return nan;
+    }
+
+    a = float64_squash_input_denormal(a, fpst);
+
+    val64 = float64_val(a);
+    sbit = 0x8000000000000000ULL & val64;
+    exp = extract64(float64_val(a), 52, 11);
+
+    if (exp == 0) {
+        return make_float64(sbit | (0x7feULL << 52));
+    } else {
+        return make_float64(sbit | (~exp & 0x7ffULL) << 52);
+    }
+}
+
+float32 HELPER(fcvtx_f64_to_f32)(float64 a, float_status *fpst)
+{
+    float32 r;
+    int old = get_float_rounding_mode(fpst);
+
+    set_float_rounding_mode(float_round_to_odd, fpst);
+    r = float64_to_float32(a, fpst);
+    set_float_rounding_mode(old, fpst);
+    return r;
+}
+
+/*
+ * AH=1 min/max have some odd special cases:
+ * comparing two zeroes (regardless of sign), (NaN, anything),
+ * or (anything, NaN) should return the second argument (possibly
+ * squashed to zero).
+ * Also, denormal outputs are not squashed to zero regardless of FZ or FZ16.
+ */
+#define AH_MINMAX_HELPER(NAME, CTYPE, FLOATTYPE, MINMAX)                \
+    CTYPE HELPER(NAME)(CTYPE a, CTYPE b, float_status *fpst)            \
+    {                                                                   \
+        bool save;                                                      \
+        CTYPE r;                                                        \
+        a = FLOATTYPE ## _squash_input_denormal(a, fpst);               \
+        b = FLOATTYPE ## _squash_input_denormal(b, fpst);               \
+        if (FLOATTYPE ## _is_zero(a) && FLOATTYPE ## _is_zero(b)) {     \
+            return b;                                                   \
+        }                                                               \
+        if (FLOATTYPE ## _is_any_nan(a) ||                              \
+            FLOATTYPE ## _is_any_nan(b)) {                              \
+            float_raise(float_flag_invalid, fpst);                      \
+            return b;                                                   \
+        }                                                               \
+        save = get_flush_to_zero(fpst);                                 \
+        set_flush_to_zero(false, fpst);                                 \
+        r = FLOATTYPE ## _ ## MINMAX(a, b, fpst);                       \
+        set_flush_to_zero(save, fpst);                                  \
+        return r;                                                       \
+    }
+
+AH_MINMAX_HELPER(vfp_ah_minh, dh_ctype_f16, float16, min)
+AH_MINMAX_HELPER(vfp_ah_mins, float32, float32, min)
+AH_MINMAX_HELPER(vfp_ah_mind, float64, float64, min)
+AH_MINMAX_HELPER(vfp_ah_maxh, dh_ctype_f16, float16, max)
+AH_MINMAX_HELPER(vfp_ah_maxs, float32, float32, max)
+AH_MINMAX_HELPER(vfp_ah_maxd, float64, float64, max)
+AH_MINMAX_HELPER(sme2_ah_fmax_b16, bfloat16, bfloat16, max)
+AH_MINMAX_HELPER(sme2_ah_fmin_b16, bfloat16, bfloat16, min)
+
+/*
+ * Slice k is the reflected IEEE CRC of one byte followed by k zero bytes.
+ * Build the tables before any vCPU starts, outside the instruction path.
+ */
+static uint32_t crc32_slice[8][256];
+
+static void __attribute__((constructor)) crc32_init_slices(void)
+{
+    for (unsigned i = 0; i < 256; i++) {
+        uint32_t c = i;
+
+        for (int bit = 0; bit < 8; bit++) {
+            c = (c >> 1) ^ ((c & 1) ? 0xedb88320u : 0);
+        }
+        crc32_slice[0][i] = c;
+    }
+    for (int k = 1; k < 8; k++) {
+        for (int i = 0; i < 256; i++) {
+            uint32_t c = crc32_slice[k - 1][i];
+
+            crc32_slice[k][i] = (c >> 8) ^ crc32_slice[0][c & 0xff];
+        }
+    }
+}
+
+static inline uint32_t crc32_word(uint32_t x, int k)
+{
+    return crc32_slice[k + 3][x & 0xff] ^
+           crc32_slice[k + 2][(x >> 8) & 0xff] ^
+           crc32_slice[k + 1][(x >> 16) & 0xff] ^
+           crc32_slice[k][x >> 24];
+}
+
+/* A64 passes X registers, but both the input and output CRC are 32 bits. */
+uint64_t HELPER(crc32_64)(uint64_t acc, uint64_t val, uint32_t bytes)
+{
+    uint32_t crc = acc;
+    uint32_t x = crc ^ val;
+
+    switch (bytes) {
+    case 1:
+        return (crc >> 8) ^ crc32_slice[0][x & 0xff];
+    case 2:
+        return (crc >> 16) ^ crc32_slice[1][x & 0xff] ^
+               crc32_slice[0][(x >> 8) & 0xff];
+    case 4:
+        return crc32_word(x, 0);
+    case 8:
+        return crc32_word(x, 4) ^ crc32_word(val >> 32, 0);
+    default:
+        g_assert_not_reached();
+    }
+}
+
+#ifdef HAVE_HOST_CRC32C
+static bool have_crc32c;
+
+#ifdef __aarch64__
+static void __attribute__((constructor)) crc32c_init_arm(void)
+{
+    have_crc32c = qemu_getauxval(AT_HWCAP) & HWCAP_CRC32;
+}
+
+__attribute__((target("+crc")))
+static uint64_t crc32c_host(uint32_t crc, uint64_t val, uint32_t bytes)
+{
+    switch (bytes) {
+    case 1:
+        return __crc32cb(crc, val);
+    case 2:
+        return __crc32ch(crc, val);
+    case 4:
+        return __crc32cw(crc, val);
+    case 8:
+        return __crc32cd(crc, val);
+    default:
+        g_assert_not_reached();
+    }
+}
+#else
+static void __attribute__((constructor)) crc32c_init_x86(void)
+{
+    unsigned a, b, c, d;
+
+    /* QEMU tracks SSE4.1 but not SSE4.2. Check the latter independently. */
+    have_crc32c = (cpuinfo_init() & CPUINFO_SSE41) &&
+                  __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_2);
+}
+
+__attribute__((target("sse4.2")))
+static uint64_t crc32c_host(uint32_t crc, uint64_t val, uint32_t bytes)
+{
+    /* Both ISAs use the raw Castagnoli accumulator, without complements. */
+    switch (bytes) {
+    case 1:
+        return _mm_crc32_u8(crc, val);
+    case 2:
+        return _mm_crc32_u16(crc, val);
+    case 4:
+        return _mm_crc32_u32(crc, val);
+    case 8:
+        return _mm_crc32_u64(crc, val);
+    default:
+        g_assert_not_reached();
+    }
+}
+#endif
+#endif
+
+uint64_t HELPER(crc32c_64)(uint64_t acc, uint64_t val, uint32_t bytes)
+{
+#ifdef HAVE_HOST_CRC32C
+    if (likely(have_crc32c)) {
+        return crc32c_host(acc, val, bytes);
+    }
+#endif
+    uint8_t buf[8];
+
+    stq_le_p(buf, val);
+
+    /* Linux crc32c converts the output to one's complement.  */
+    return crc32c(acc, buf, bytes) ^ 0xffffffff;
+}
+
+/*
+ * AdvSIMD half-precision
+ */
+
+#define ADVSIMD_HELPER(name, suffix) HELPER(glue(glue(advsimd_, name), suffix))
+
+#define ADVSIMD_HALFOP(name) \
+uint32_t ADVSIMD_HELPER(name, h)(uint32_t a, uint32_t b, float_status *fpst) \
+{ \
+    return float16_ ## name(a, b, fpst);    \
+}
+
+#define ADVSIMD_TWOHALFOP(name)                                         \
+uint32_t ADVSIMD_HELPER(name, 2h)(uint32_t two_a, uint32_t two_b,       \
+                                  float_status *fpst)                   \
+{ \
+    float16  a1, a2, b1, b2;                        \
+    uint32_t r1, r2;                                \
+    a1 = extract32(two_a, 0, 16);                   \
+    a2 = extract32(two_a, 16, 16);                  \
+    b1 = extract32(two_b, 0, 16);                   \
+    b2 = extract32(two_b, 16, 16);                  \
+    r1 = float16_ ## name(a1, b1, fpst);            \
+    r2 = float16_ ## name(a2, b2, fpst);            \
+    return deposit32(r1, 16, 16, r2);               \
+}
+
+ADVSIMD_TWOHALFOP(add)
+ADVSIMD_TWOHALFOP(sub)
+ADVSIMD_TWOHALFOP(mul)
+ADVSIMD_TWOHALFOP(div)
+ADVSIMD_TWOHALFOP(min)
+ADVSIMD_TWOHALFOP(max)
+ADVSIMD_TWOHALFOP(minnum)
+ADVSIMD_TWOHALFOP(maxnum)
+
+/* Data processing - scalar floating-point and advanced SIMD */
+static float16 float16_mulx(float16 a, float16 b, float_status *fpst)
+{
+    a = float16_squash_input_denormal(a, fpst);
+    b = float16_squash_input_denormal(b, fpst);
+
+    if ((float16_is_zero(a) && float16_is_infinity(b)) ||
+        (float16_is_infinity(a) && float16_is_zero(b))) {
+        /* 2.0 with the sign bit set to sign(A) XOR sign(B) */
+        return make_float16((1U << 14) |
+                            ((float16_val(a) ^ float16_val(b)) & (1U << 15)));
+    }
+    return float16_mul(a, b, fpst);
+}
+
+ADVSIMD_HALFOP(mulx)
+ADVSIMD_TWOHALFOP(mulx)
+
+/* fused multiply-accumulate */
+uint32_t HELPER(advsimd_muladdh)(uint32_t a, uint32_t b, uint32_t c,
+                                 float_status *fpst)
+{
+    return float16_muladd(a, b, c, 0, fpst);
+}
+
+uint32_t HELPER(advsimd_muladd2h)(uint32_t two_a, uint32_t two_b,
+                                  uint32_t two_c, float_status *fpst)
+{
+    float16  a1, a2, b1, b2, c1, c2;
+    uint32_t r1, r2;
+    a1 = extract32(two_a, 0, 16);
+    a2 = extract32(two_a, 16, 16);
+    b1 = extract32(two_b, 0, 16);
+    b2 = extract32(two_b, 16, 16);
+    c1 = extract32(two_c, 0, 16);
+    c2 = extract32(two_c, 16, 16);
+    r1 = float16_muladd(a1, b1, c1, 0, fpst);
+    r2 = float16_muladd(a2, b2, c2, 0, fpst);
+    return deposit32(r1, 16, 16, r2);
+}
+
+/*
+ * Floating point comparisons produce an integer result. Softfloat
+ * routines return float_relation types which we convert to the 0/-1
+ * Neon requires.
+ */
+
+#define ADVSIMD_CMPRES(test) (test) ? 0xffff : 0
+
+uint32_t HELPER(advsimd_ceq_f16)(uint32_t a, uint32_t b, float_status *fpst)
+{
+    int compare = float16_compare_quiet(a, b, fpst);
+    return ADVSIMD_CMPRES(compare == float_relation_equal);
+}
+
+uint32_t HELPER(advsimd_cge_f16)(uint32_t a, uint32_t b, float_status *fpst)
+{
+    int compare = float16_compare(a, b, fpst);
+    return ADVSIMD_CMPRES(compare == float_relation_greater ||
+                          compare == float_relation_equal);
+}
+
+uint32_t HELPER(advsimd_cgt_f16)(uint32_t a, uint32_t b, float_status *fpst)
+{
+    int compare = float16_compare(a, b, fpst);
+    return ADVSIMD_CMPRES(compare == float_relation_greater);
+}
+
+uint32_t HELPER(advsimd_acge_f16)(uint32_t a, uint32_t b, float_status *fpst)
+{
+    float16 f0 = float16_abs(a);
+    float16 f1 = float16_abs(b);
+    int compare = float16_compare(f0, f1, fpst);
+    return ADVSIMD_CMPRES(compare == float_relation_greater ||
+                          compare == float_relation_equal);
+}
+
+uint32_t HELPER(advsimd_acgt_f16)(uint32_t a, uint32_t b, float_status *fpst)
+{
+    float16 f0 = float16_abs(a);
+    float16 f1 = float16_abs(b);
+    int compare = float16_compare(f0, f1, fpst);
+    return ADVSIMD_CMPRES(compare == float_relation_greater);
+}
+
+/* Round to integral with the same exception rules as scalar VFP. */
+uint32_t HELPER(advsimd_rinth_exact)(uint32_t x, float_status *fp_status)
+{
+    return HELPER(rinth_exact)(x, fp_status);
+}
+
+uint32_t HELPER(advsimd_rinth)(uint32_t x, float_status *fp_status)
+{
+    return HELPER(rinth)(x, fp_status);
+}
+
+static int el_from_spsr(uint32_t spsr)
+{
+    /* Return the exception level that this SPSR is requesting a return to,
+     * or -1 if it is invalid (an illegal return)
+     */
+    if (spsr & PSTATE_nRW) {
+        switch (spsr & CPSR_M) {
+        case ARM_CPU_MODE_USR:
+            return 0;
+        case ARM_CPU_MODE_HYP:
+            return 2;
+        case ARM_CPU_MODE_FIQ:
+        case ARM_CPU_MODE_IRQ:
+        case ARM_CPU_MODE_SVC:
+        case ARM_CPU_MODE_ABT:
+        case ARM_CPU_MODE_UND:
+        case ARM_CPU_MODE_SYS:
+            return 1;
+        case ARM_CPU_MODE_MON:
+            /* Returning to Mon from AArch64 is never possible,
+             * so this is an illegal return.
+             */
+        default:
+            return -1;
+        }
+    } else {
+        if (extract32(spsr, 1, 1)) {
+            /* Return with reserved M[1] bit set */
+            return -1;
+        }
+        if (extract32(spsr, 0, 4) == 1) {
+            /* return to EL0 with M[0] bit set */
+            return -1;
+        }
+        return extract32(spsr, 2, 2);
+    }
+}
+
+static void cpsr_write_from_spsr_elx(CPUARMState *env,
+                                     uint32_t val)
+{
+    uint32_t mask;
+
+    /* Save SPSR_ELx.SS into PSTATE. */
+    env->pstate = (env->pstate & ~PSTATE_SS) | (val & PSTATE_SS);
+    val &= ~PSTATE_SS;
+
+    /* Move DIT to the correct location for CPSR */
+    if (val & PSTATE_DIT) {
+        val &= ~PSTATE_DIT;
+        val |= CPSR_DIT;
+    }
+
+    mask = aarch32_cpsr_valid_mask(env->features, \
+        &env_archcpu(env)->isar);
+    cpsr_write(env, val, mask, CPSRWriteRaw);
+}
+
+G_GNUC_NO_INLINE
+static void exception_return_slow(CPUARMState *env, uint64_t new_pc)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    int cur_el = arm_current_el(env);
+    unsigned int spsr_idx = aarch64_banked_spsr_index(cur_el);
+    uint32_t spsr;
+    int new_el;
+    bool return_to_aa64;
+    bool from_guarded = arm_is_guarded(env);
+
+    if (from_guarded) {
+        spsr = env->gxf.spsr_gl[cur_el];
+    } else {
+        spsr = env->banked_spsr[spsr_idx];
+    }
+
+    return_to_aa64 = (spsr & PSTATE_nRW) == 0;
+
+    aarch64_save_sp(env, cur_el);
+
+    arm_clear_exclusive(env);
+
+    /* We must squash the PSTATE.SS bit to zero unless both of the
+     * following hold:
+     *  1. debug exceptions are currently disabled
+     *  2. singlestep will be active in the EL we return to
+     * We check 1 here and 2 after we've done the pstate/cpsr write() to
+     * transition to the EL we're going to.
+     */
+    if (arm_generate_debug_exceptions(env)) {
+        spsr &= ~PSTATE_SS;
+    }
+
+    new_el = el_from_spsr(spsr);
+    if (new_el == -1) {
+        goto illegal_return;
+    }
+    if (new_el > cur_el || (new_el == 2 && !arm_is_el2_enabled(env))) {
+        /* Disallow return to an EL which is unimplemented or higher
+         * than the current one.
+         */
+        goto illegal_return;
+    }
+
+    /*
+     * FEAT_RME forbids return from EL3 to a lower exception level
+     * with an invalid security state.
+     * We don't need an explicit check for FEAT_RME here because we enforce
+     * in scr_write() that you can't set the NSE bit without it.
+     */
+    if (cur_el == 3 && new_el < 3 &&
+        (env->cp15.scr_el3 & (SCR_NS | SCR_NSE)) == SCR_NSE) {
+        goto illegal_return;
+    }
+
+    if (new_el != 0 && arm_el_is_aa64(env, new_el) != return_to_aa64) {
+        /* Return to an EL which is configured for a different register width */
+        goto illegal_return;
+    }
+
+    if (!return_to_aa64 && !cpu_isar_feature(aa64_aa32, cpu)) {
+        /* Return to AArch32 when CPU is AArch64-only */
+        goto illegal_return;
+    }
+
+    if (new_el == 1 && (arm_hcr_el2_eff(env) & HCR_TGE)) {
+        goto illegal_return;
+    }
+
+    if (arm_pre_el_change_hooks_needed(cpu)) {
+        bql_lock();
+        arm_call_pre_el_change_hook(cpu);
+        bql_unlock();
+    }
+
+    if (!return_to_aa64) {
+        env->aarch64 = false;
+        /* We do a raw CPSR write because aarch64_sync_64_to_32()
+         * will sort the register banks out for us, and we've already
+         * caught all the bad-mode cases in el_from_spsr().
+         */
+        cpsr_write_from_spsr_elx(env, spsr);
+        if (!arm_singlestep_active(env)) {
+            env->pstate &= ~PSTATE_SS;
+        }
+        aarch64_sync_64_to_32(env);
+
+        if (spsr & CPSR_T) {
+            env->regs[15] = new_pc & ~0x1;
+        } else {
+            env->regs[15] = new_pc & ~0x3;
+        }
+        helper_rebuild_hflags_a32(env, new_el);
+        qemu_log_mask(CPU_LOG_INT, "Exception return from AArch64 EL%d to "
+                      "AArch32 EL%d PC 0x%" PRIx32 "\n",
+                      cur_el, new_el, env->regs[15]);
+    } else {
+        int tbii;
+
+        env->aarch64 = true;
+        spsr &= aarch64_pstate_valid_mask(&cpu->isar);
+        pstate_write(env, spsr);
+        if (!arm_singlestep_active(env)) {
+            env->pstate &= ~PSTATE_SS;
+        }
+        /*
+         * M1-style GXF: an eret from a guarded level to EL0 enters GL0
+         * (TXM); any other eret to EL0 leaves it. EL0 has one MMU index for
+         * both, so flush it when that changes.
+         */
+        if (env->sprr_cfg.unified_perms && new_el == 0 &&
+            (env->gxf.gxf_status_el[0] & 1) != from_guarded) {
+            env->gxf.gxf_status_el[0] =
+                (env->gxf.gxf_status_el[0] & ~1ULL) | from_guarded;
+            tlb_flush_by_mmuidx(env_cpu(env), ARMMMUIdxBit_E10_0);
+        }
+        aarch64_restore_sp(env, new_el);
+        helper_rebuild_hflags_a64(env, new_el);
+
+        /*
+         * Apply TBI to the exception return address.  We had to delay this
+         * until after we selected the new EL, so that we could select the
+         * correct TBI+TBID bits.  This is made easier by waiting until after
+         * the hflags rebuild, since we can pull the composite TBII field
+         * from there.
+         */
+        tbii = EX_TBFLAG_A64(env->hflags, TBII);
+        if ((tbii >> extract64(new_pc, 55, 1)) & 1) {
+            /* TBI is enabled. */
+            int core_mmu_idx = arm_env_mmu_index(env);
+            if (regime_has_2_ranges(core_to_aa64_mmu_idx(core_mmu_idx))) {
+                new_pc = sextract64(new_pc, 0, 56);
+            } else {
+                new_pc = extract64(new_pc, 0, 56);
+            }
+        }
+        env->pc = new_pc;
+
+        qemu_log_mask(CPU_LOG_INT, "Exception return from AArch64 EL%d to "
+                      "AArch64 EL%d PC 0x%" PRIx64 "\n",
+                      cur_el, new_el, env->pc);
+    }
+
+    /*
+     * Note that cur_el can never be 0.  If new_el is 0, then
+     * el0_a64 is return_to_aa64, else el0_a64 is ignored.
+     */
+    aarch64_sve_change_el(env, cur_el, new_el, return_to_aa64);
+
+    if (arm_el_change_hooks_needed(cpu)) {
+        bql_lock();
+        arm_call_el_change_hook(cpu);
+        bql_unlock();
+    }
+
+    return;
+
+illegal_return:
+    /* Illegal return events of various kinds have architecturally
+     * mandated behaviour:
+     * restore NZCV and DAIF from SPSR_ELx
+     * set PSTATE.IL
+     * restore PC from ELR_ELx
+     * no change to exception level, execution state or stack pointer
+     */
+    env->pstate |= PSTATE_IL;
+    env->pc = new_pc;
+    spsr &= PSTATE_NZCV | PSTATE_DAIF | PSTATE_ALLINT;
+    spsr |= pstate_read(env) & ~(PSTATE_NZCV | PSTATE_DAIF | PSTATE_ALLINT);
+    pstate_write(env, spsr);
+    if (!arm_singlestep_active(env)) {
+        env->pstate &= ~PSTATE_SS;
+    }
+    helper_rebuild_hflags_a64(env, cur_el);
+    qemu_log_mask(LOG_GUEST_ERROR, "Illegal exception return at EL%d: "
+                  "resuming execution at 0x%" PRIx64 "\n", cur_el, env->pc);
+}
+
+void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    CPUState *cs = env_cpu(env);
+    uint32_t spsr = env->banked_spsr[aarch64_banked_spsr_index(1)];
+    uint32_t mode = spsr & (PSTATE_M | PSTATE_nRW | PSTATE_IL);
+    int new_el, tbii;
+
+    /*
+     * With EL1 the highest EL, EL1 is A64 and HCR_EL2 is ineffective.
+     * Leave both guarded returns and GL0 changes (including the shared
+     * EL0 TLB flush) to the full path. Check before changing either SP.
+     */
+    if (unlikely(cpu_isar_feature(aa64_rme, cpu) ||
+                 cpu_isar_feature(aa64_sve, cpu) ||
+                 cpu_isar_feature(aa64_sme, cpu) ||
+                 cpu_isar_feature(aa64_mte, cpu) ||
+                 cpu_isar_feature(aa64_bti, cpu) ||
+                 FIELD_EX64_IDREG(&cpu->isar, ID_AA64PFR1, GCS) ||
+                 arm_pre_el_change_hooks_needed(cpu) ||
+                 arm_el_change_hooks_needed(cpu) ||
+                 !is_a64(env) || !arm_feature(env, ARM_FEATURE_AARCH64) ||
+                 (env->features & (BIT_ULL(ARM_FEATURE_M) |
+                                   BIT_ULL(ARM_FEATURE_EL2) |
+                                   BIT_ULL(ARM_FEATURE_EL3))) ||
+                 arm_current_el(env) != 1 ||
+                 (mode != PSTATE_MODE_EL0t && mode != PSTATE_MODE_EL1t &&
+                  mode != PSTATE_MODE_EL1h) ||
+                 ((env->gxf.gxf_status_el[0] |
+                   env->gxf.gxf_status_el[1]) & 1) ||
+                 /* MDSCR_EL1.{SS,KDE,MDE} */
+                 (env->cp15.mdscr_el1 & (BIT(0) | BIT(13) | BIT(15))) ||
+                 cs->singlestep_enabled || !QTAILQ_EMPTY(&cs->breakpoints) ||
+                 !QTAILQ_EMPTY(&cs->watchpoints) ||
+                 qemu_loglevel_mask(CPU_LOG_INT | LOG_GUEST_ERROR))) {
+        exception_return_slow(env, new_pc);
+        return;
+    }
+
+    new_el = mode >> 2;
+    env->sp_el[env->pstate & PSTATE_SP] = env->xregs[31];
+    arm_clear_exclusive(env);
+    pstate_write(env, spsr & aarch64_pstate_valid_mask(&cpu->isar));
+    /* As in the full path, clear SS after populating the NZCV cache. */
+    env->pstate &= ~PSTATE_SS;
+    env->xregs[31] = env->sp_el[mode & PSTATE_SP];
+    helper_rebuild_hflags_a64(env, new_el);
+
+    /* Both targets use the two-range EL1 translation regime. */
+    tbii = EX_TBFLAG_A64(env->hflags, TBII);
+    if ((tbii >> extract64(new_pc, 55, 1)) & 1) {
+        new_pc = sextract64(new_pc, 0, 56);
+    }
+    env->pc = new_pc;
+}
+
+void HELPER(gexit)(CPUARMState *env)
+{
+    int cur_el = arm_current_el(env);
+    uint32_t spsr = env->gxf.spsr_gl[cur_el];
+    bool return_to_gl = (env->gxf.aspsr_gl[cur_el] & 1) != 0;
+    static unsigned gxf_exit_text_count;
+    static unsigned gxf_sptm_text_count;
+    static unsigned gxf_exit_callback_count;
+
+    /* 关闭诊断时不读取客体文本，避免每次 GEXIT 都做额外的地址翻译。 */
+    if (qemu_loglevel_mask(LOG_GUEST_ERROR) &&
+        env_cpu(env)->cpu_index == 0) {
+        char text[256] = { 0 };
+        unsigned n = __atomic_add_fetch(&gxf_exit_text_count, 1,
+                                        __ATOMIC_RELAXED);
+
+        cpu_memory_rw_debug(env_cpu(env), env->xregs[1], (uint8_t *)text,
+                            sizeof(text) - 1, false);
+        if (n <= 8 ||
+            (env->xregs[0] == 4 &&
+             __atomic_add_fetch(&gxf_exit_callback_count, 1,
+                                __ATOMIC_RELAXED) <= 32) ||
+            (g_str_has_prefix(text, "[SPTM]") &&
+             __atomic_add_fetch(&gxf_sptm_text_count, 1,
+                                __ATOMIC_RELAXED) <= 32)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                      "gxf: exit snapshot n=%u pc=%016" PRIx64
+                      " elr=%016" PRIx64 " x0=%016" PRIx64
+                      " x1=%016" PRIx64 " x2=%016" PRIx64
+                      " x3=%016" PRIx64 " x4=%016" PRIx64
+                      " x5=%016" PRIx64 " x6=%016" PRIx64
+                      " x7=%016" PRIx64 " x19=%016" PRIx64
+                      " x20=%016" PRIx64 " x21=%016" PRIx64
+                      " x22=%016" PRIx64 " x29=%016" PRIx64
+                      " x30=%016" PRIx64 " sp=%016" PRIx64
+                      " spsr=%08x aspsr=%016" PRIx64
+                      " status=%016" PRIx64 " x1text=%.*s\n",
+                      n, env->pc,
+                      env->gxf.elr_gl[cur_el], env->xregs[0], env->xregs[1],
+                      env->xregs[2], env->xregs[3], env->xregs[4],
+                      env->xregs[5], env->xregs[6], env->xregs[7],
+                      env->xregs[19], env->xregs[20], env->xregs[21],
+                      env->xregs[22], env->xregs[29], env->xregs[30],
+                      env->xregs[31], spsr, env->gxf.aspsr_gl[cur_el],
+                      env->gxf.gxf_status_el[cur_el], (int)sizeof(text), text);
+        }
+    }
+
+    qemu_log_mask(CPU_LOG_INT,
+                  "GXF exit cpu%d EL%d pc=%016" PRIx64
+                  " pstate=%x spsr=%x sp=%016" PRIx64
+                  " sp0=%016" PRIx64 " sp1=%016" PRIx64
+                  " gl1=%016" PRIx64 " aspsr=%016" PRIx64
+                  " elr=%016" PRIx64 " x0=%016" PRIx64
+                  " x1=%016" PRIx64 " x2=%016" PRIx64 "\n",
+                  env_cpu(env)->cpu_index, cur_el, env->pc,
+                  pstate_read(env), spsr, env->xregs[31],
+                  env->sp_el[0], env->sp_el[1], env->gxf.sp_gl[1],
+                  env->gxf.aspsr_gl[cur_el],
+                  env->gxf.elr_gl[cur_el], env->xregs[0], env->xregs[1],
+                  env->xregs[2]);
+
+    aarch64_save_sp(env, cur_el);
+
+    if (arm_generate_debug_exceptions(env)) {
+        spsr &= ~PSTATE_SS;
+    }
+
+    spsr &= aarch64_pstate_valid_mask(&env_archcpu(env)->isar);
+    pstate_write(env, spsr);
+
+    if (!arm_singlestep_active(env)) {
+        env->pstate &= ~PSTATE_SS;
+    }
+
+    /* ASPSR_GL[0] selects whether GEXIT returns to GL or the ordinary EL. */
+    env->gxf.gxf_status_el[cur_el] =
+        (env->gxf.gxf_status_el[cur_el] & ~1ULL) | return_to_gl;
+    aarch64_restore_sp(env, cur_el);
+    env->pc = env->gxf.elr_gl[cur_el];
+    helper_rebuild_hflags_a64(env, cur_el);
+    qemu_log_mask(CPU_LOG_INT,
+                  "GXF return cpu%d EL%d pc=%016" PRIx64
+                  " pstate=%x sp=%016" PRIx64
+                  " sp0=%016" PRIx64 " sp1=%016" PRIx64
+                  " gl1=%016" PRIx64 "\n",
+                  env_cpu(env)->cpu_index, cur_el, env->pc,
+                  pstate_read(env), env->xregs[31],
+                  env->sp_el[0], env->sp_el[1], env->gxf.sp_gl[1]);
+    qemu_log_mask(CPU_LOG_INT, "Guarded execution exit from AArch64 GL%d to "
+                      "AArch64 EL%d PC 0x%" PRIx64 "\n",
+                      cur_el, cur_el, env->pc);
+    return;
+}
+
+static inline QEMU_ALWAYS_INLINE void dc_zva_block(CPUARMState *env,
+                                                  uint64_t vaddr_in,
+                                                  int blocklen, uintptr_t ra)
+{
+    /*
+     * Implement DC ZVA, which zeroes a fixed-length block of memory.
+     * Note that we do not implement the (architecturally mandated)
+     * alignment fault for attempts to use this on Device memory
+     * (which matches the usual QEMU behaviour of not implementing either
+     * alignment faults or any memory attribute handling).
+     */
+    uint64_t vaddr = vaddr_in & ~(blocklen - 1);
+    int mmu_idx = arm_env_mmu_index(env);
+    void *mem;
+
+    /*
+     * Trapless lookup.  In addition to actual invalid page, may
+     * return NULL for I/O, watchpoints, clean pages, etc.
+     */
+    mem = tlb_vaddr_to_host(env, vaddr, MMU_DATA_STORE, mmu_idx);
+
+    if (unlikely(!mem)) {
+        /*
+         * Trap if accessing an invalid page.  DC_ZVA requires that we supply
+         * the original pointer for an invalid page.  But watchpoints require
+         * that we probe the actual space.  So do both.
+         */
+        (void) probe_write(env, vaddr_in, 1, mmu_idx, ra);
+        mem = probe_write(env, vaddr, blocklen, mmu_idx, ra);
+
+        if (unlikely(!mem)) {
+            /*
+             * The only remaining reason for mem == NULL is I/O.
+             * Just do a series of byte writes as the architecture demands.
+             */
+            for (int i = 0; i < blocklen; i++) {
+                cpu_stb_mmuidx_ra(env, vaddr + i, 0, mmu_idx, ra);
+            }
+            return;
+        }
+    }
+
+    memset(mem, 0, blocklen);
+}
+
+void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
+{
+    uintptr_t ra = GETPC();
+    int blocklen = 4 << env_archcpu(env)->dcz_blocksize;
+
+    /* Specialize alignment and RAM stores for a 64-byte cache line. */
+    if (likely(blocklen == 64)) {
+        dc_zva_block(env, vaddr_in, 64, ra);
+    } else {
+        dc_zva_block(env, vaddr_in, blocklen, ra);
+    }
+}
+
+void HELPER(unaligned_access)(CPUARMState *env, uint64_t addr,
+                              uint32_t access_type, uint32_t mmu_idx)
+{
+    arm_cpu_do_unaligned_access(env_cpu(env), addr, access_type,
+                                mmu_idx, GETPC());
+}
+
+/* Memory operations (memset, memmove, memcpy) */
+
+/*
+ * Return true if the CPY* and SET* insns can execute; compare
+ * pseudocode CheckMOPSEnabled(), though we refactor it a little.
+ */
+static bool mops_enabled(CPUARMState *env)
+{
+    int el = arm_current_el(env);
+
+    if (el < 2 &&
+        (arm_hcr_el2_eff(env) & (HCR_E2H | HCR_TGE)) != (HCR_E2H | HCR_TGE) &&
+        !(arm_hcrx_el2_eff(env) & HCRX_MSCEN)) {
+        return false;
+    }
+
+    if (el == 0) {
+        if (!el_is_in_host(env, 0)) {
+            return env->cp15.sctlr_el[1] & SCTLR_MSCEN;
+        } else {
+            return env->cp15.sctlr_el[2] & SCTLR_MSCEN;
+        }
+    }
+    return true;
+}
+
+static void check_mops_enabled(CPUARMState *env, uintptr_t ra)
+{
+    if (!mops_enabled(env)) {
+        raise_exception_ra(env, EXCP_UDEF, syn_uncategorized(),
+                           exception_target_el(env), ra);
+    }
+}
+
+/*
+ * Return the target exception level for an exception due
+ * to mismatched arguments in a FEAT_MOPS copy or set.
+ * Compare pseudocode MismatchedCpySetTargetEL()
+ */
+static int mops_mismatch_exception_target_el(CPUARMState *env)
+{
+    int el = arm_current_el(env);
+
+    if (el > 1) {
+        return el;
+    }
+    if (el == 0 && (arm_hcr_el2_eff(env) & HCR_TGE)) {
+        return 2;
+    }
+    if (el == 1 && (arm_hcrx_el2_eff(env) & HCRX_MCE2)) {
+        return 2;
+    }
+    return 1;
+}
+
+/*
+ * Check whether an M or E instruction was executed with a CF value
+ * indicating the wrong option for this implementation.
+ * Assumes we are always Option A.
+ */
+static void check_mops_wrong_option(CPUARMState *env, uint32_t syndrome,
+                                    uintptr_t ra)
+{
+    if (env->CF != 0) {
+        syndrome |= 1 << 17; /* Set the wrong-option bit */
+        raise_exception_ra(env, EXCP_UDEF, syndrome,
+                           mops_mismatch_exception_target_el(env), ra);
+    }
+}
+
+/*
+ * Return the maximum number of bytes we can transfer starting at addr
+ * without crossing a page boundary.
+ */
+static uint64_t page_limit(uint64_t addr)
+{
+    return TARGET_PAGE_ALIGN(addr + 1) - addr;
+}
+
+/*
+ * Return the number of bytes we can copy starting from addr and working
+ * backwards without crossing a page boundary.
+ */
+static uint64_t page_limit_rev(uint64_t addr)
+{
+    return (addr & ~TARGET_PAGE_MASK) + 1;
+}
+
+/*
+ * Perform part of a memory set on an area of guest memory starting at
+ * toaddr (a dirty address) and extending for setsize bytes.
+ *
+ * Returns the number of bytes actually set, which might be less than
+ * setsize; the caller should loop until the whole set has been done.
+ * The caller should ensure that the guest registers are correct
+ * for the possibility that the first byte of the set encounters
+ * an exception or watchpoint. We guarantee not to take any faults
+ * for bytes other than the first.
+ */
+static uint64_t set_step(CPUARMState *env, uint64_t toaddr,
+                         uint64_t setsize, uint32_t data, int memidx,
+                         uint32_t *mtedesc, uintptr_t ra)
+{
+    void *mem;
+
+    setsize = MIN(setsize, page_limit(toaddr));
+    if (*mtedesc) {
+        uint64_t mtesize = mte_mops_probe(env, toaddr, setsize, *mtedesc);
+        if (mtesize == 0) {
+            /* Trap, or not. All CPU state is up to date */
+            mte_check_fail(env, *mtedesc, toaddr, ra);
+            /* Continue, with no further MTE checks required */
+            *mtedesc = 0;
+        } else {
+            /* Advance to the end, or to the tag mismatch */
+            setsize = MIN(setsize, mtesize);
+        }
+    }
+
+    /*
+     * Trapless lookup: returns NULL for invalid page, I/O,
+     * watchpoints, clean pages, etc.
+     */
+    mem = tlb_vaddr_to_host(env, toaddr, MMU_DATA_STORE, memidx);
+    if (unlikely(!mem)) {
+        /*
+         * Slow-path: just do one byte write. This will handle the
+         * watchpoint, invalid page, etc handling correctly.
+         * For clean code pages, the next iteration will see
+         * the page dirty and will use the fast path.
+         */
+        cpu_stb_mmuidx_ra(env, toaddr, data, memidx, ra);
+        return 1;
+    }
+
+    /* Easy case: just memset the host memory */
+    memset(mem, data, setsize);
+    return setsize;
+}
+
+/*
+ * Similar, but setting tags. The architecture requires us to do this
+ * in 16-byte chunks. SETP accesses are not tag checked; they set
+ * the tags.
+ */
+static uint64_t set_step_tags(CPUARMState *env, uint64_t toaddr,
+                              uint64_t setsize, uint32_t data, int memidx,
+                              uint32_t *mtedesc, uintptr_t ra)
+{
+    void *mem;
+
+    setsize = MIN(setsize, page_limit(toaddr));
+
+    /*
+     * Trapless lookup: returns NULL for invalid page, I/O,
+     * watchpoints, clean pages, etc.
+     */
+    mem = tlb_vaddr_to_host(env, toaddr, MMU_DATA_STORE, memidx);
+    if (unlikely(!mem)) {
+        /*
+         * Slow-path: just do one write. This will handle the
+         * watchpoint, invalid page, etc handling correctly.
+         * The architecture requires that we do 16 bytes at a time,
+         * and we know both ptr and size are 16 byte aligned.
+         * For clean code pages, the next iteration will see
+         * the page dirty and will use the fast path.
+         */
+        uint64_t repldata = data * 0x0101010101010101ULL;
+        MemOpIdx oi16 = make_memop_idx(MO_TE | MO_128, memidx);
+        cpu_st16_mmu(env, toaddr, int128_make128(repldata, repldata), oi16, ra);
+        mte_mops_set_tags(env, toaddr, 16, *mtedesc);
+        return 16;
+    }
+
+    /* Easy case: just memset the host memory */
+    memset(mem, data, setsize);
+    mte_mops_set_tags(env, toaddr, setsize, *mtedesc);
+    return setsize;
+}
+
+typedef uint64_t StepFn(CPUARMState *env, uint64_t toaddr,
+                        uint64_t setsize, uint32_t data,
+                        int memidx, uint32_t *mtedesc, uintptr_t ra);
+
+/* Extract register numbers from a MOPS exception syndrome value */
+static int mops_destreg(uint32_t syndrome)
+{
+    return extract32(syndrome, 10, 5);
+}
+
+static int mops_srcreg(uint32_t syndrome)
+{
+    return extract32(syndrome, 5, 5);
+}
+
+static int mops_sizereg(uint32_t syndrome)
+{
+    return extract32(syndrome, 0, 5);
+}
+
+/*
+ * Return true if TCMA and TBI bits mean we need to do MTE checks.
+ * We only need to do this once per MOPS insn, not for every page.
+ */
+static bool mte_checks_needed(uint64_t ptr, uint32_t desc)
+{
+    int bit55 = extract64(ptr, 55, 1);
+
+    /*
+     * Note that tbi_check() returns true for "access checked" but
+     * tcma_check() returns true for "access unchecked".
+     */
+    if (!tbi_check(desc, bit55)) {
+        return false;
+    }
+    return !tcma_check(desc, bit55, allocation_tag_from_addr(ptr));
+}
+
+/* Take an exception if the SETG addr/size are not granule aligned */
+static void check_setg_alignment(CPUARMState *env, uint64_t ptr, uint64_t size,
+                                 uint32_t memidx, uintptr_t ra)
+{
+    if ((size != 0 && !QEMU_IS_ALIGNED(ptr, TAG_GRANULE)) ||
+        !QEMU_IS_ALIGNED(size, TAG_GRANULE)) {
+        arm_cpu_do_unaligned_access(env_cpu(env), ptr, MMU_DATA_STORE,
+                                    memidx, ra);
+
+    }
+}
+
+static uint64_t arm_reg_or_xzr(CPUARMState *env, int reg)
+{
+    /*
+     * Runtime equivalent of cpu_reg() -- return the CPU register value,
+     * for contexts when index 31 means XZR (not SP).
+     */
+    return reg == 31 ? 0 : env->xregs[reg];
+}
+
+/*
+ * For the Memory Set operation, our implementation chooses
+ * always to use "option A", where we update Xd to the final
+ * address in the SETP insn, and set Xn to be -(bytes remaining).
+ * On SETM and SETE insns we only need update Xn.
+ *
+ * @env: CPU
+ * @syndrome: syndrome value for mismatch exceptions
+ * (also contains the register numbers we need to use)
+ * @mtedesc: MTE descriptor word
+ * @stepfn: function which does a single part of the set operation
+ * @is_setg: true if this is the tag-setting SETG variant
+ */
+static void do_setp(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                    StepFn *stepfn, bool is_setg, uintptr_t ra)
+{
+    /* Prologue: we choose to do up to the next page boundary */
+    int rd = mops_destreg(syndrome);
+    int rs = mops_srcreg(syndrome);
+    int rn = mops_sizereg(syndrome);
+    uint8_t data = arm_reg_or_xzr(env, rs);
+    uint32_t memidx = REG_FIELD_EX32(mtedesc, MTEDESC, MIDX);
+    uint64_t toaddr = env->xregs[rd];
+    uint64_t setsize = env->xregs[rn];
+    uint64_t stagesetsize, step;
+
+    check_mops_enabled(env, ra);
+
+    if (setsize > INT64_MAX) {
+        setsize = INT64_MAX;
+        if (is_setg) {
+            setsize &= ~0xf;
+        }
+    }
+
+    if (unlikely(is_setg)) {
+        check_setg_alignment(env, toaddr, setsize, memidx, ra);
+    } else if (!mte_checks_needed(toaddr, mtedesc)) {
+        mtedesc = 0;
+    }
+
+    stagesetsize = MIN(setsize, page_limit(toaddr));
+    while (stagesetsize) {
+        env->xregs[rd] = toaddr;
+        env->xregs[rn] = setsize;
+        step = stepfn(env, toaddr, stagesetsize, data, memidx, &mtedesc, ra);
+        toaddr += step;
+        setsize -= step;
+        stagesetsize -= step;
+    }
+    /* Insn completed, so update registers to the Option A format */
+    env->xregs[rd] = toaddr + setsize;
+    env->xregs[rn] = -setsize;
+
+    /* Set NZCV = 0000 to indicate we are an Option A implementation */
+    env->NF = 0;
+    env->ZF = 1; /* our env->ZF encoding is inverted */
+    env->CF = 0;
+    env->VF = 0;
+}
+
+void HELPER(setp)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+{
+    do_setp(env, syndrome, mtedesc, set_step, false, GETPC());
+}
+
+void HELPER(setgp)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+{
+    do_setp(env, syndrome, mtedesc, set_step_tags, true, GETPC());
+}
+
+static void do_setm(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                    StepFn *stepfn, bool is_setg, uintptr_t ra)
+{
+    /* Main: we choose to do all the full-page chunks */
+    CPUState *cs = env_cpu(env);
+    int rd = mops_destreg(syndrome);
+    int rs = mops_srcreg(syndrome);
+    int rn = mops_sizereg(syndrome);
+    uint8_t data = arm_reg_or_xzr(env, rs);
+    uint64_t toaddr = env->xregs[rd] + env->xregs[rn];
+    uint64_t setsize = -env->xregs[rn];
+    uint32_t memidx = REG_FIELD_EX32(mtedesc, MTEDESC, MIDX);
+    uint64_t step, stagesetsize;
+
+    check_mops_enabled(env, ra);
+
+    /*
+     * We're allowed to NOP out "no data to copy" before the consistency
+     * checks; we choose to do so.
+     */
+    if (env->xregs[rn] == 0) {
+        return;
+    }
+
+    check_mops_wrong_option(env, syndrome, ra);
+
+    /*
+     * Our implementation will work fine even if we have an unaligned
+     * destination address, and because we update Xn every time around
+     * the loop below and the return value from stepfn() may be less
+     * than requested, we might find toaddr is unaligned. So we don't
+     * have an IMPDEF check for alignment here.
+     */
+
+    if (unlikely(is_setg)) {
+        check_setg_alignment(env, toaddr, setsize, memidx, ra);
+    } else if (!mte_checks_needed(toaddr, mtedesc)) {
+        mtedesc = 0;
+    }
+
+    /* Do the actual memset: we leave the last partial page to SETE */
+    stagesetsize = setsize & TARGET_PAGE_MASK;
+    while (stagesetsize > 0) {
+        step = stepfn(env, toaddr, stagesetsize, data, memidx, &mtedesc, ra);
+        toaddr += step;
+        setsize -= step;
+        stagesetsize -= step;
+        env->xregs[rn] = -setsize;
+        if (stagesetsize > 0 && unlikely(cpu_loop_exit_requested(cs))) {
+            cpu_loop_exit_restore(cs, ra);
+        }
+    }
+}
+
+void HELPER(setm)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+{
+    do_setm(env, syndrome, mtedesc, set_step, false, GETPC());
+}
+
+void HELPER(setgm)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+{
+    do_setm(env, syndrome, mtedesc, set_step_tags, true, GETPC());
+}
+
+static void do_sete(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc,
+                    StepFn *stepfn, bool is_setg, uintptr_t ra)
+{
+    /* Epilogue: do the last partial page */
+    int rd = mops_destreg(syndrome);
+    int rs = mops_srcreg(syndrome);
+    int rn = mops_sizereg(syndrome);
+    uint8_t data = arm_reg_or_xzr(env, rs);
+    uint64_t toaddr = env->xregs[rd] + env->xregs[rn];
+    uint64_t setsize = -env->xregs[rn];
+    uint32_t memidx = REG_FIELD_EX32(mtedesc, MTEDESC, MIDX);
+    uint64_t step;
+
+    check_mops_enabled(env, ra);
+
+    /*
+     * We're allowed to NOP out "no data to copy" before the consistency
+     * checks; we choose to do so.
+     */
+    if (setsize == 0) {
+        return;
+    }
+
+    check_mops_wrong_option(env, syndrome, ra);
+
+    /*
+     * Our implementation has no address alignment requirements, but
+     * we do want to enforce the "less than a page" size requirement,
+     * so we don't need to have the "check for interrupts" here.
+     */
+    if (setsize >= TARGET_PAGE_SIZE) {
+        raise_exception_ra(env, EXCP_UDEF, syndrome,
+                           mops_mismatch_exception_target_el(env), ra);
+    }
+
+    if (unlikely(is_setg)) {
+        check_setg_alignment(env, toaddr, setsize, memidx, ra);
+    } else if (!mte_checks_needed(toaddr, mtedesc)) {
+        mtedesc = 0;
+    }
+
+    /* Do the actual memset */
+    while (setsize > 0) {
+        step = stepfn(env, toaddr, setsize, data, memidx, &mtedesc, ra);
+        toaddr += step;
+        setsize -= step;
+        env->xregs[rn] = -setsize;
+    }
+}
+
+void HELPER(sete)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+{
+    do_sete(env, syndrome, mtedesc, set_step, false, GETPC());
+}
+
+void HELPER(setge)(CPUARMState *env, uint32_t syndrome, uint32_t mtedesc)
+{
+    do_sete(env, syndrome, mtedesc, set_step_tags, true, GETPC());
+}
+
+/*
+ * Perform part of a memory copy from the guest memory at fromaddr
+ * and extending for copysize bytes, to the guest memory at
+ * toaddr. Both addresses are dirty.
+ *
+ * Returns the number of bytes actually set, which might be less than
+ * copysize; the caller should loop until the whole copy has been done.
+ * The caller should ensure that the guest registers are correct
+ * for the possibility that the first byte of the copy encounters
+ * an exception or watchpoint. We guarantee not to take any faults
+ * for bytes other than the first.
+ */
+static uint64_t copy_step(CPUARMState *env, uint64_t toaddr, uint64_t fromaddr,
+                          uint64_t copysize, int wmemidx, int rmemidx,
+                          uint32_t *wdesc, uint32_t *rdesc, uintptr_t ra)
+{
+    void *rmem;
+    void *wmem;
+
+    /* Don't cross a page boundary on either source or destination */
+    copysize = MIN(copysize, page_limit(toaddr));
+    copysize = MIN(copysize, page_limit(fromaddr));
+    /*
+     * Handle MTE tag checks: either handle the tag mismatch for byte 0,
+     * or else copy up to but not including the byte with the mismatch.
+     */
+    if (*rdesc) {
+        uint64_t mtesize = mte_mops_probe(env, fromaddr, copysize, *rdesc);
+        if (mtesize == 0) {
+            mte_check_fail(env, *rdesc, fromaddr, ra);
+            *rdesc = 0;
+        } else {
+            copysize = MIN(copysize, mtesize);
+        }
+    }
+    if (*wdesc) {
+        uint64_t mtesize = mte_mops_probe(env, toaddr, copysize, *wdesc);
+        if (mtesize == 0) {
+            mte_check_fail(env, *wdesc, toaddr, ra);
+            *wdesc = 0;
+        } else {
+            copysize = MIN(copysize, mtesize);
+        }
+    }
+
+    /* Trapless lookup of whether we can get a host memory pointer */
+    wmem = tlb_vaddr_to_host(env, toaddr, MMU_DATA_STORE, wmemidx);
+    rmem = tlb_vaddr_to_host(env, fromaddr, MMU_DATA_LOAD, rmemidx);
+
+    /*
+     * If we don't have host memory for both source and dest then just
+     * do a single byte copy. This will handle watchpoints, invalid pages,
+     * etc correctly. For clean code pages, the next iteration will see
+     * the page dirty and will use the fast path.
+     */
+    if (unlikely(!rmem || !wmem)) {
+        uint8_t byte;
+        if (rmem) {
+            byte = *(uint8_t *)rmem;
+        } else {
+            byte = cpu_ldub_mmuidx_ra(env, fromaddr, rmemidx, ra);
+        }
+        if (wmem) {
+            *(uint8_t *)wmem = byte;
+        } else {
+            cpu_stb_mmuidx_ra(env, toaddr, byte, wmemidx, ra);
+        }
+        return 1;
+    }
+
+    /* Easy case: just memmove the host memory */
+    memmove(wmem, rmem, copysize);
+    return copysize;
+}
+
+/*
+ * Do part of a backwards memory copy. Here toaddr and fromaddr point
+ * to the *last* byte to be copied.
+ */
+static uint64_t copy_step_rev(CPUARMState *env, uint64_t toaddr,
+                              uint64_t fromaddr,
+                              uint64_t copysize, int wmemidx, int rmemidx,
+                              uint32_t *wdesc, uint32_t *rdesc, uintptr_t ra)
+{
+    void *rmem;
+    void *wmem;
+
+    /* Don't cross a page boundary on either source or destination */
+    copysize = MIN(copysize, page_limit_rev(toaddr));
+    copysize = MIN(copysize, page_limit_rev(fromaddr));
+
+    /*
+     * Handle MTE tag checks: either handle the tag mismatch for byte 0,
+     * or else copy up to but not including the byte with the mismatch.
+     */
+    if (*rdesc) {
+        uint64_t mtesize = mte_mops_probe_rev(env, fromaddr, copysize, *rdesc);
+        if (mtesize == 0) {
+            mte_check_fail(env, *rdesc, fromaddr, ra);
+            *rdesc = 0;
+        } else {
+            copysize = MIN(copysize, mtesize);
+        }
+    }
+    if (*wdesc) {
+        uint64_t mtesize = mte_mops_probe_rev(env, toaddr, copysize, *wdesc);
+        if (mtesize == 0) {
+            mte_check_fail(env, *wdesc, toaddr, ra);
+            *wdesc = 0;
+        } else {
+            copysize = MIN(copysize, mtesize);
+        }
+    }
+
+    /* Trapless lookup of whether we can get a host memory pointer */
+    wmem = tlb_vaddr_to_host(env, toaddr, MMU_DATA_STORE, wmemidx);
+    rmem = tlb_vaddr_to_host(env, fromaddr, MMU_DATA_LOAD, rmemidx);
+
+    /*
+     * If we don't have host memory for both source and dest then just
+     * do a single byte copy. This will handle watchpoints, invalid pages,
+     * etc correctly. For clean code pages, the next iteration will see
+     * the page dirty and will use the fast path.
+     */
+    if (unlikely(!rmem || !wmem)) {
+        uint8_t byte;
+        if (rmem) {
+            byte = *(uint8_t *)rmem;
+        } else {
+            byte = cpu_ldub_mmuidx_ra(env, fromaddr, rmemidx, ra);
+        }
+        if (wmem) {
+            *(uint8_t *)wmem = byte;
+        } else {
+            cpu_stb_mmuidx_ra(env, toaddr, byte, wmemidx, ra);
+        }
+        return 1;
+    }
+
+    /*
+     * Easy case: just memmove the host memory. Note that wmem and
+     * rmem here point to the *last* byte to copy.
+     */
+    memmove(wmem - (copysize - 1), rmem - (copysize - 1), copysize);
+    return copysize;
+}
+
+/*
+ * for the Memory Copy operation, our implementation chooses always
+ * to use "option A", where we update Xd and Xs to the final addresses
+ * in the CPYP insn, and then in CPYM and CPYE only need to update Xn.
+ *
+ * @env: CPU
+ * @syndrome: syndrome value for mismatch exceptions
+ * (also contains the register numbers we need to use)
+ * @wdesc: MTE descriptor for the writes (destination)
+ * @rdesc: MTE descriptor for the reads (source)
+ * @move: true if this is CPY (memmove), false for CPYF (memcpy forwards)
+ */
+static void do_cpyp(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                    uint32_t rdesc, uint32_t move, uintptr_t ra)
+{
+    int rd = mops_destreg(syndrome);
+    int rs = mops_srcreg(syndrome);
+    int rn = mops_sizereg(syndrome);
+    uint32_t rmemidx = REG_FIELD_EX32(rdesc, MTEDESC, MIDX);
+    uint32_t wmemidx = REG_FIELD_EX32(wdesc, MTEDESC, MIDX);
+    bool forwards = true;
+    uint64_t toaddr = env->xregs[rd];
+    uint64_t fromaddr = env->xregs[rs];
+    uint64_t copysize = env->xregs[rn];
+    uint64_t stagecopysize, step;
+
+    check_mops_enabled(env, ra);
+
+
+    if (move) {
+        /*
+         * Copy backwards if necessary. The direction for a non-overlapping
+         * copy is IMPDEF; we choose forwards.
+         */
+        if (copysize > 0x007FFFFFFFFFFFFFULL) {
+            copysize = 0x007FFFFFFFFFFFFFULL;
+        }
+        uint64_t fs = extract64(fromaddr, 0, 56);
+        uint64_t ts = extract64(toaddr, 0, 56);
+        uint64_t fe = extract64(fromaddr + copysize, 0, 56);
+
+        if (fs < ts && fe > ts) {
+            forwards = false;
+        }
+    } else {
+        if (copysize > INT64_MAX) {
+            copysize = INT64_MAX;
+        }
+    }
+
+    if (!mte_checks_needed(fromaddr, rdesc)) {
+        rdesc = 0;
+    }
+    if (!mte_checks_needed(toaddr, wdesc)) {
+        wdesc = 0;
+    }
+
+    if (forwards) {
+        stagecopysize = MIN(copysize, page_limit(toaddr));
+        stagecopysize = MIN(stagecopysize, page_limit(fromaddr));
+        while (stagecopysize) {
+            env->xregs[rd] = toaddr;
+            env->xregs[rs] = fromaddr;
+            env->xregs[rn] = copysize;
+            step = copy_step(env, toaddr, fromaddr, stagecopysize,
+                             wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            toaddr += step;
+            fromaddr += step;
+            copysize -= step;
+            stagecopysize -= step;
+        }
+        /* Insn completed, so update registers to the Option A format */
+        env->xregs[rd] = toaddr + copysize;
+        env->xregs[rs] = fromaddr + copysize;
+        env->xregs[rn] = -copysize;
+    } else {
+        /*
+         * In a reverse copy the to and from addrs in Xs and Xd are the start
+         * of the range, but it's more convenient for us to work with pointers
+         * to the last byte being copied.
+         */
+        toaddr += copysize - 1;
+        fromaddr += copysize - 1;
+        stagecopysize = MIN(copysize, page_limit_rev(toaddr));
+        stagecopysize = MIN(stagecopysize, page_limit_rev(fromaddr));
+        while (stagecopysize) {
+            env->xregs[rn] = copysize;
+            step = copy_step_rev(env, toaddr, fromaddr, stagecopysize,
+                                 wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            copysize -= step;
+            stagecopysize -= step;
+            toaddr -= step;
+            fromaddr -= step;
+        }
+        /*
+         * Insn completed, so update registers to the Option A format.
+         * For a reverse copy this is no different to the CPYP input format.
+         */
+        env->xregs[rn] = copysize;
+    }
+
+    /* Set NZCV = 0000 to indicate we are an Option A implementation */
+    env->NF = 0;
+    env->ZF = 1; /* our env->ZF encoding is inverted */
+    env->CF = 0;
+    env->VF = 0;
+}
+
+void HELPER(cpyp)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                  uint32_t rdesc)
+{
+    do_cpyp(env, syndrome, wdesc, rdesc, true, GETPC());
+}
+
+void HELPER(cpyfp)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                   uint32_t rdesc)
+{
+    do_cpyp(env, syndrome, wdesc, rdesc, false, GETPC());
+}
+
+static void do_cpym(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                    uint32_t rdesc, uint32_t move, uintptr_t ra)
+{
+    /* Main: we choose to copy until less than a page remaining */
+    CPUState *cs = env_cpu(env);
+    int rd = mops_destreg(syndrome);
+    int rs = mops_srcreg(syndrome);
+    int rn = mops_sizereg(syndrome);
+    uint32_t rmemidx = REG_FIELD_EX32(rdesc, MTEDESC, MIDX);
+    uint32_t wmemidx = REG_FIELD_EX32(wdesc, MTEDESC, MIDX);
+    bool forwards = true;
+    uint64_t toaddr, fromaddr, copysize, step;
+
+    check_mops_enabled(env, ra);
+
+    /* We choose to NOP out "no data to copy" before consistency checks */
+    if (env->xregs[rn] == 0) {
+        return;
+    }
+
+    check_mops_wrong_option(env, syndrome, ra);
+
+    if (move) {
+        forwards = (int64_t)env->xregs[rn] < 0;
+    }
+
+    if (forwards) {
+        toaddr = env->xregs[rd] + env->xregs[rn];
+        fromaddr = env->xregs[rs] + env->xregs[rn];
+        copysize = -env->xregs[rn];
+    } else {
+        copysize = env->xregs[rn];
+        /* This toaddr and fromaddr point to the *last* byte to copy */
+        toaddr = env->xregs[rd] + copysize - 1;
+        fromaddr = env->xregs[rs] + copysize - 1;
+    }
+
+    if (!mte_checks_needed(fromaddr, rdesc)) {
+        rdesc = 0;
+    }
+    if (!mte_checks_needed(toaddr, wdesc)) {
+        wdesc = 0;
+    }
+
+    /* Our implementation has no particular parameter requirements for CPYM */
+
+    /* Do the actual memmove */
+    if (forwards) {
+        while (copysize >= TARGET_PAGE_SIZE) {
+            step = copy_step(env, toaddr, fromaddr, copysize,
+                             wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            toaddr += step;
+            fromaddr += step;
+            copysize -= step;
+            env->xregs[rn] = -copysize;
+            if (copysize >= TARGET_PAGE_SIZE &&
+                unlikely(cpu_loop_exit_requested(cs))) {
+                cpu_loop_exit_restore(cs, ra);
+            }
+        }
+    } else {
+        while (copysize >= TARGET_PAGE_SIZE) {
+            step = copy_step_rev(env, toaddr, fromaddr, copysize,
+                                 wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            toaddr -= step;
+            fromaddr -= step;
+            copysize -= step;
+            env->xregs[rn] = copysize;
+            if (copysize >= TARGET_PAGE_SIZE &&
+                unlikely(cpu_loop_exit_requested(cs))) {
+                cpu_loop_exit_restore(cs, ra);
+            }
+        }
+    }
+}
+
+void HELPER(cpym)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                  uint32_t rdesc)
+{
+    do_cpym(env, syndrome, wdesc, rdesc, true, GETPC());
+}
+
+void HELPER(cpyfm)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                   uint32_t rdesc)
+{
+    do_cpym(env, syndrome, wdesc, rdesc, false, GETPC());
+}
+
+static void do_cpye(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                    uint32_t rdesc, uint32_t move, uintptr_t ra)
+{
+    /* Epilogue: do the last partial page */
+    int rd = mops_destreg(syndrome);
+    int rs = mops_srcreg(syndrome);
+    int rn = mops_sizereg(syndrome);
+    uint32_t rmemidx = REG_FIELD_EX32(rdesc, MTEDESC, MIDX);
+    uint32_t wmemidx = REG_FIELD_EX32(wdesc, MTEDESC, MIDX);
+    bool forwards = true;
+    uint64_t toaddr, fromaddr, copysize, step;
+
+    check_mops_enabled(env, ra);
+
+    /* We choose to NOP out "no data to copy" before consistency checks */
+    if (env->xregs[rn] == 0) {
+        return;
+    }
+
+    check_mops_wrong_option(env, syndrome, ra);
+
+    if (move) {
+        forwards = (int64_t)env->xregs[rn] < 0;
+    }
+
+    if (forwards) {
+        toaddr = env->xregs[rd] + env->xregs[rn];
+        fromaddr = env->xregs[rs] + env->xregs[rn];
+        copysize = -env->xregs[rn];
+    } else {
+        copysize = env->xregs[rn];
+        /* This toaddr and fromaddr point to the *last* byte to copy */
+        toaddr = env->xregs[rd] + copysize - 1;
+        fromaddr = env->xregs[rs] + copysize - 1;
+    }
+
+    if (!mte_checks_needed(fromaddr, rdesc)) {
+        rdesc = 0;
+    }
+    if (!mte_checks_needed(toaddr, wdesc)) {
+        wdesc = 0;
+    }
+
+    /* Check the size; we don't want to have do a check-for-interrupts */
+    if (copysize >= TARGET_PAGE_SIZE) {
+        raise_exception_ra(env, EXCP_UDEF, syndrome,
+                           mops_mismatch_exception_target_el(env), ra);
+    }
+
+    /* Do the actual memmove */
+    if (forwards) {
+        while (copysize > 0) {
+            step = copy_step(env, toaddr, fromaddr, copysize,
+                             wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            toaddr += step;
+            fromaddr += step;
+            copysize -= step;
+            env->xregs[rn] = -copysize;
+        }
+    } else {
+        while (copysize > 0) {
+            step = copy_step_rev(env, toaddr, fromaddr, copysize,
+                                 wmemidx, rmemidx, &wdesc, &rdesc, ra);
+            toaddr -= step;
+            fromaddr -= step;
+            copysize -= step;
+            env->xregs[rn] = copysize;
+        }
+    }
+}
+
+void HELPER(cpye)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                  uint32_t rdesc)
+{
+    do_cpye(env, syndrome, wdesc, rdesc, true, GETPC());
+}
+
+void HELPER(cpyfe)(CPUARMState *env, uint32_t syndrome, uint32_t wdesc,
+                   uint32_t rdesc)
+{
+    do_cpye(env, syndrome, wdesc, rdesc, false, GETPC());
+}
+
+static bool is_guarded_page(CPUARMState *env, target_ulong addr, uintptr_t ra)
+{
+    CPUTLBEntryFull *full;
+    void *host;
+    int mmu_idx = cpu_mmu_index(env_cpu(env), true);
+    int flags = probe_access_full(env, addr, 0, MMU_INST_FETCH, mmu_idx,
+                                  false, &host, &full, ra);
+
+    assert(!(flags & TLB_INVALID_MASK));
+    (void)flags;
+    return full->extra.arm.guarded;
+}
+
+void HELPER(guarded_page_check)(CPUARMState *env)
+{
+    /*
+     * We have already verified that bti is enabled, and that the
+     * instruction at PC is not ok for BTYPE.  This is always at
+     * the beginning of a block, so PC is always up-to-date and
+     * no unwind is required.
+     */
+    if (is_guarded_page(env, env->pc, 0)) {
+        raise_exception(env, EXCP_UDEF, syn_btitrap(env->btype),
+                        exception_target_el(env));
+    }
+}
+
+void HELPER(guarded_page_br)(CPUARMState *env, target_ulong pc)
+{
+    /*
+     * We have already checked for branch via x16 and x17.
+     * What remains for choosing BTYPE is checking for a guarded page.
+     */
+    env->btype = is_guarded_page(env, pc, GETPC()) ? 3 : 1;
+}
+
+static void *get_page_read(CPUARMState *env, uint64_t vaddr_in, int mmu_idx)
+{
+    uint64_t vaddr = vaddr_in & TARGET_PAGE_MASK;
+
+    void *mem = tlb_vaddr_to_host(env, vaddr, MMU_DATA_LOAD, mmu_idx);
+    if (unlikely(!mem)) {
+        uintptr_t ra = GETPC();
+
+        /*
+         * Trap if accessing an invalid page.
+         */
+        (void) probe_read(env, vaddr_in, 1, mmu_idx, ra);
+        mem = probe_read(env, vaddr, TARGET_PAGE_SIZE, mmu_idx, ra);
+    }
+
+    return mem;
+}
+
+static void *get_page_write(CPUARMState *env, uint64_t vaddr_in, int mmu_idx)
+{
+    uint64_t vaddr = vaddr_in & TARGET_PAGE_MASK;
+
+    void *mem = tlb_vaddr_to_host(env, vaddr, MMU_DATA_STORE, mmu_idx);
+    if (unlikely(!mem)) {
+        uintptr_t ra = GETPC();
+
+        /*
+         * Trap if accessing an invalid page.
+         */
+        (void) probe_write(env, vaddr_in, 1, mmu_idx, ra);
+        mem = probe_write(env, vaddr, TARGET_PAGE_SIZE, mmu_idx, ra);
+    }
+
+    return mem;
+}
+
+uint64_t HELPER(wkdmc)(CPUARMState *env, uint64_t vaddr_in, uint64_t vaddr_out)
+{
+    int mmu_idx;
+    char *in_mem;
+    char *out_mem;
+    int out_offset;
+    int csize;
+
+    if (TARGET_PAGE_BITS < 10 || TARGET_PAGE_BITS > 14) {
+        return -1;
+    }
+
+    mmu_idx = arm_env_mmu_index(env);
+    vaddr_in &= TARGET_PAGE_MASK;
+    vaddr_out &= ~0x3f;
+    in_mem = get_page_read(env, vaddr_in, mmu_idx);
+    out_mem = get_page_write(env, vaddr_out, mmu_idx);
+    out_offset = vaddr_out - (vaddr_out & TARGET_PAGE_MASK);
+    csize = TARGET_PAGE_SIZE - out_offset;
+
+    if (in_mem == NULL || out_mem == NULL) {
+        return -1;
+    }
+
+    int n = WKdm_compress(in_mem, out_mem + out_offset, csize);
+    if (n <= 0) {
+        return n;
+    }
+    if (n > csize) {
+        return -1;
+    }
+    return n >> 6;
+}
+
+uint64_t HELPER(wkdmd)(CPUARMState *env, uint64_t vaddr_in, uint64_t vaddr_out)
+{
+    int mmu_idx;
+    uint8_t *in_mem, *out_mem;
+    int in_offset;
+    int csize;
+
+    if (TARGET_PAGE_BITS < 10 || TARGET_PAGE_BITS > 14) {
+        return 0x3000;
+    }
+
+    mmu_idx = arm_env_mmu_index(env);
+    vaddr_out &= TARGET_PAGE_MASK;
+    vaddr_in &= ~0x3f;
+    in_mem = get_page_read(env, vaddr_in, mmu_idx);
+    out_mem = get_page_write(env, vaddr_out, mmu_idx);
+    in_offset = vaddr_in - (vaddr_in & TARGET_PAGE_MASK);
+    csize = TARGET_PAGE_SIZE - in_offset;
+
+    if (in_mem == NULL || out_mem == NULL) {
+        return 0x3000;
+    }
+
+    if (WKdm_decompress(in_mem + in_offset, out_mem, csize)) {
+        return 0;
+    }
+
+    return 0x3000;
+}
+
+/*
+ * vphone diagnostic (VPHONE_LOOKUP_STATS=1): counts, per vCPU thread, why
+ * translated code ends in a lookup_and_goto_ptr (the reasons in
+ * translate-a64.c), logged (LOG_GUEST_ERROR) every 2^24 lookups of a thread.
+ */
+static const char *const vphone_lookup_names[] = {
+    "other", "br", "blr", "ret", "braz", "blraz", "reta", "bra", "blra",
+    "nochain", "fallthrough-page", "direct-branch-page",
+};
+static __thread uint64_t vphone_lookup_counts[12];
+static __thread uint64_t vphone_lookup_total;
+
+/* a counter register read without the BQL (VPHONE_FAST_CNT, translate-a64.c) */
+uint64_t HELPER(vphone_cnt_read)(CPUARMState *env, const void *rip)
+{
+    const ARMCPRegInfo *ri = rip;
+
+    return ri->readfn(env, ri);
+}
+
+void HELPER(vphone_mark)(CPUARMState *env)
+{
+    vphone_mark_op(env, env->xregs[0], env->xregs[1]);
+}
+
+/*
+ * vphone diagnostic (VPHONE_SYSREG_STATS=1): executed system register
+ * accesses per (register, flags), in one global table, dumped (top 40) at
+ * each VPHONE_MARK begin/end. Flags: VPHONE_SR_*, current EL << 8.
+ */
+#define VPHONE_SR_SLOTS 4096
+static struct {
+    const ARMCPRegInfo *ri;
+    uint32_t fl;
+    uint64_t n;
+} vphone_sr[VPHONE_SR_SLOTS];
+static QemuMutex vphone_sr_lock;
+static bool vphone_sr_init;
+
+void HELPER(vphone_sysreg_stat)(const void *p, uint32_t fl)
+{
+    const ARMCPRegInfo *ri = p;
+    uint32_t h = (((uintptr_t)ri >> 4) * 0x9e3779b1u ^ fl * 0x85ebca6bu) % VPHONE_SR_SLOTS;
+
+    for (int i = 0; i < VPHONE_SR_SLOTS; i++, h = (h + 1) % VPHONE_SR_SLOTS) {
+        if (qatomic_read(&vphone_sr[h].ri) == ri && vphone_sr[h].fl == fl) {
+            qatomic_inc(&vphone_sr[h].n);
+            return;
+        }
+        if (qatomic_read(&vphone_sr[h].ri) == NULL) {
+            if (!qatomic_read(&vphone_sr_init)) {
+                return;
+            }
+            qemu_mutex_lock(&vphone_sr_lock);
+            if (vphone_sr[h].ri == NULL) {
+                vphone_sr[h].fl = fl;
+                qatomic_set(&vphone_sr[h].ri, ri);
+            }
+            qemu_mutex_unlock(&vphone_sr_lock);
+            if (vphone_sr[h].ri == ri && vphone_sr[h].fl == fl) {
+                qatomic_inc(&vphone_sr[h].n);
+                return;
+            }
+        }
+    }
+}
+
+static int vphone_sr_cmp(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+void vphone_sysreg_dump(const char *what)
+{
+    uint64_t (*order)[2];
+    int n = 0;
+
+    if (!qatomic_read(&vphone_sr_init)) {
+        return;
+    }
+    order = g_malloc(sizeof(*order) * VPHONE_SR_SLOTS);
+    for (int i = 0; i < VPHONE_SR_SLOTS; i++) {
+        if (vphone_sr[i].ri) {
+            order[n][0] = qatomic_read(&vphone_sr[i].n);
+            order[n][1] = i;
+            n++;
+        }
+    }
+    qsort(order, n, sizeof(order[0]), vphone_sr_cmp);
+    for (int k = 0; k < n && k < 40; k++) {
+        int i = order[k][1];
+        uint32_t fl = vphone_sr[i].fl;
+        fprintf(stderr, "vphone-sysreg %s %s n=%" PRIu64 " el=%u %s%s%s%s%s\n", what,
+                vphone_sr[i].ri->name, order[k][0], fl >> 8,
+                fl & VPHONE_SR_READ ? "read" : "write",
+                fl & VPHONE_SR_TBEND ? " tbend" : "",
+                fl & VPHONE_SR_IO ? " io" : "",
+                fl & VPHONE_SR_FN ? " fn" : "",
+                fl & VPHONE_SR_ACCESSFN ? " accessfn" : "");
+    }
+    g_free(order);
+}
+
+bool vphone_sysreg_stats_enable(void)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *e = getenv("VPHONE_SYSREG_STATS");
+        on = e && *e && atoi(e) != 0;
+        if (on) {
+            qemu_mutex_init(&vphone_sr_lock);
+            qatomic_set(&vphone_sr_init, true);
+        }
+    }
+    return on;
+}
+
+void HELPER(vphone_lookup_stat)(uint32_t reason)
+{
+    if (reason >= ARRAY_SIZE(vphone_lookup_counts)) {
+        reason = 0;
+    }
+    vphone_lookup_counts[reason]++;
+    if (!(++vphone_lookup_total & ((1u << 24) - 1))) {
+        g_autoptr(GString) line = g_string_new("lookupstat");
+        g_string_append_printf(line, " cpu=%d", current_cpu ? current_cpu->cpu_index : -1);
+        for (int i = 0; i < ARRAY_SIZE(vphone_lookup_counts); i++) {
+            g_string_append_printf(line, " %s=%" PRIu64, vphone_lookup_names[i],
+                                   vphone_lookup_counts[i]);
+        }
+        qemu_log_mask(LOG_GUEST_ERROR, "%s\n", line->str);
+    }
+}
+
+/*
+ * vphone diagnostic (VPHONE_LOOKUP_STATS=1): why a checked cross-page link
+ * (translate-a64.c gen_goto_tb_checked) took the slow way, read from the
+ * same softmmu TLB entry its code checked: the code comparator invalid (-1,
+ * flushed), the page right but flag bits set, another page in the entry,
+ * or the page right but another host address than the link's.
+ */
+static const char *const vphone_xpage_names[] = {
+    "xp-empty", "xp-flags", "xp-other", "xp-host",
+};
+static __thread uint64_t vphone_xpage_counts[4];
+static __thread uint64_t vphone_xpage_total;
+
+void HELPER(vphone_xpage_why)(CPUARMState *env, void *wantp, uint32_t fi)
+{
+    CPUState *cs = env_cpu(env);
+    CPUTLBDescFast *f = &cs->neg.tlb.f[fi];
+    uint64_t pc = env->pc;
+    uintptr_t off = (pc >> (TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS)) & f->mask;
+    CPUTLBEntry *e = (CPUTLBEntry *)((char *)f->table + off);
+    uint64_t tag = e->addr_code, page = pc & TARGET_PAGE_MASK;
+    uintptr_t want = qatomic_read((uintptr_t *)wantp);
+    int why;
+
+    if (tag == -1) {
+        why = 0;
+    } else if ((tag & TARGET_PAGE_MASK) == page && tag != page) {
+        why = 1;
+    } else if ((tag & TARGET_PAGE_MASK) != page) {
+        why = 2;
+    } else {
+        why = 3;
+        (void)want;
+    }
+    vphone_xpage_counts[why]++;
+    if (!(++vphone_xpage_total & ((1u << 22) - 1))) {
+        g_autoptr(GString) line = g_string_new("xpagestat");
+        g_string_append_printf(line, " cpu=%d", cs->cpu_index);
+        for (int i = 0; i < ARRAY_SIZE(vphone_xpage_counts); i++) {
+            g_string_append_printf(line, " %s=%" PRIu64, vphone_xpage_names[i],
+                                   vphone_xpage_counts[i]);
+        }
+        qemu_log_mask(LOG_GUEST_ERROR, "%s\n", line->str);
+    }
+}
+
+void vphone_tb_jmp_cache_prefetch(CPUState *cpu, vaddr pc);
+
+/* A call's return address: its TB lookup's entry, prefetched (cpu-exec.c). */
+void HELPER(vphone_prefetch_ret)(CPUARMState *env, uint64_t ret_pc)
+{
+    vphone_tb_jmp_cache_prefetch(env_cpu(env), ret_pc);
+}
